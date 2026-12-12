@@ -26,9 +26,35 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 
 - `gen_bot_qr.py` — per-bot keypair + QR (`qr/<bot>.png`)
 - `mesh_crypto.py` — Meshenger signaling crypto + framing (mirrors `Crypto.kt`, `PacketReader`/`PacketWriter`)
-- `mesh_voice.py` — the endpoint: `--bot grok-bot --bind <tailnet-ip> [--port 10001]`
+- `mesh_voice.py` — the endpoint: `--bot grok-bot --bind <tailnet-ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]`
 - `test_phone.py` — simulated Meshenger caller (aiortc + same crypto) for testing
-- `venv/` — Python env (qrcode, pillow, pynacl, aiortc)
+- `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
+- `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
+- `requirements.txt` / `requirements-speech.txt` — core deps / optional faster-whisper STT
+- `mesh-voice.service` + `SERVICE.md` — persistent systemd service setup notes
+- `venv/` — Python env (aiortc, pynacl, qrcode, pillow, numpy); create with `python3 -m venv venv && ./venv/bin/python -m pip install -r requirements.txt`
+
+## Speech pipeline (local)
+
+`speech_pipeline.py` turns an inbound utterance into a spoken reply:
+audio frames are collected into utterances (silence-triggered, 16 kHz
+mono), transcribed, answered, synthesized to WAV, and queued onto a
+persistent outbound audio track. Enable it on the endpoint with
+`--speech`; backends are commands/engines you choose:
+
+- **STT**: `--stt-backend faster-whisper` (optional, `requirements-speech.txt`),
+  `--stt-backend command --stt-cmd "<cmd> {file}"` (transcript on stdout), or
+  `stub` for tests. Default `auto` uses faster-whisper if installed.
+- **Agent**: `--agent-cmd "<cmd>"` (transcript on stdin, reply on stdout).
+  Default is a local echo responder, so a bare `--speech` run is a loopback
+  demo, not a brain.
+- **TTS**: `--tts-backend espeak`, `--tts-backend command --tts-cmd "<cmd>"`
+  (reply text on stdin, WAV bytes on stdout, e.g. a piper wrapper), or
+  `tone` (test-only beep, not speech).
+- Offline demo: `./venv/bin/python speech_pipeline.py --demo-text "hello" --tts-backend tone`
+
+By default (no `--speech`) the endpoint keeps v1 behaviour: greeting MP3
+only, inbound audio counted, not transcribed.
 
 ## Verified
 
@@ -37,17 +63,26 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
   ed25519 mutual authentication (caller key checked on both ends). PASS.
 - QR payload validated against the app's parser rules (`Contact.fromJSON`,
   `isValidName`, hex handling).
+- 2026-12-12 loopback smoke on this host (venv + `requirements.txt`):
+  `test_phone.py` PASS in both v1 greeting mode and `--speech` mode
+  (signaling + WebRTC connected, greeting track added in v1; queued
+  speech track in `--speech`). `test_pipeline.py` PASS 12/12 (utterance
+  collection, stub STT → echo agent → tone TTS, command agent/TTS,
+  16 kHz → 48 kHz frame conversion, queued track). Note: `test_phone.py`
+  sends no microphone audio, so live utterance handling is covered by
+  `test_pipeline.py` frame feeding, not by a real caller.
 
 ## Honest gaps
 
-- **WebRTC media couldn't be tested in this sandbox** — it blocks UDP, and
-  aiortc's ICE is UDP-only here. The offer/answer exchange itself works; on a
-  normal host (e.g. grokbot-box) ICE will complete over the tailnet. Verify on
-  deploy with a real Meshenger call.
-- **Voice pipeline not yet built**: inbound audio → STT → agent → TTS →
-  outbound audio track. The hook is `VoiceEndpoint.on_audio_track()`. TTS
-  exists (`/opt/hatch/bin/tts`); STT needs a pick (faster-whisper); the agent
-  brain needs a choice (DeepSeek is already wired via vault for HelixMain).
+- **Real-phone/tailnet media unverified**: on loopback (127.0.0.1) ICE/DTLS
+  completes and `test_phone.py` passes. A real Meshenger call over the
+  tailnet (grokbot-box) is still the deploy-day check.
+- **Speech backends not picked/installed on this host**: the pipeline is
+  built locally, but no real STT/TTS/agent engine is wired in yet.
+  faster-whisper is the STT pick (optional install); the previously noted
+  `/opt/hatch/bin/tts` is not present on this host, so TTS is espeak,
+  piper-via-command, or your `--tts-cmd`. The agent brain still needs a
+  choice (`--agent-cmd`; DeepSeek via vault was noted for HelixMain).
 - **Deploy blocked**: needs the Tailscale tunnel approval for grokbot-box
   (still not surfacing). When it opens: copy `mesh_voice.py`,
   `mesh_crypto.py`, the key, and run with `--bind 100.109.5.90`.

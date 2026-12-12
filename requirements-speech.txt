@@ -1,0 +1,6 @@
+# Optional real speech-to-text. Core requirements stay in requirements.txt.
+# Install with: ./venv/bin/python -m pip install -r requirements-speech.txt
+# TTS engines are NOT pip packages here (espeak-ng/system binary, piper, or
+# your own --tts-cmd); the pipeline talks to them as commands.
+-r requirements.txt
+faster-whisper

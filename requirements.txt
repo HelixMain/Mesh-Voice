@@ -1,0 +1,5 @@
+aiortc
+PyNaCl
+qrcode
+Pillow
+numpy

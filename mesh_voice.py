@@ -17,8 +17,11 @@ exactly like the app: crypto_sign(own key) prepended with own public key,
 then crypto_box_seal() to the peer's ed25519->curve25519 key.
 
 Media is standard WebRTC (aiortc). The bot auto-answers — no human taps
-"accept". Phase 2 (not yet wired): STT on the inbound audio track ->
-agent -> TTS on the outbound track. See on_audio_track().
+"accept". With --speech, inbound audio goes through the local speech
+pipeline (STT -> agent reply -> TTS, see speech_pipeline.py) and the
+reply is queued onto a persistent outbound audio track. Without it,
+v1 behaviour applies: the greeting MP3 is played and inbound audio is
+only counted.
 
 Usage:
     mesh_voice.py --bot grok-bot --bind 100.109.5.90 [--port 10001]
@@ -34,6 +37,17 @@ import sys
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.contrib.media import MediaPlayer
 
+from speech_pipeline import (
+    OUT_SR,
+    QueuedAudioTrack,
+    SpeechPipeline,
+    UtteranceCollector,
+    make_agent,
+    make_stt,
+    make_tts,
+    out_frames_from_wav,
+)
+
 from mesh_crypto import (
     decrypt_message,
     encode_frame,
@@ -47,7 +61,8 @@ SERVER_PORT = 10001
 
 
 class VoiceEndpoint:
-    def __init__(self, bot, seed, bind, port, ring_seconds=1.5, greeting=None):
+    def __init__(self, bot, seed, bind, port, ring_seconds=1.5, greeting=None,
+                 speech=None):
         self.bot = bot
         self.seed = seed
         self.own_pub = public_key_from_seed(seed)
@@ -55,6 +70,7 @@ class VoiceEndpoint:
         self.port = port
         self.ring_seconds = ring_seconds
         self.greeting = greeting
+        self.speech = speech  # SpeechPipeline or None (v1 greeting-only)
         self.calls = []
         self._players = []  # keep MediaPlayers alive for the call duration
 
@@ -104,8 +120,17 @@ class VoiceEndpoint:
         pc = RTCPeerConnection()
         self.calls.append(pc)
 
+        # Outgoing audio: with --speech, one persistent queued track is
+        # added before negotiation (aiortc cannot add tracks mid-call);
+        # greeting frames and later TTS replies are queued onto it.
+        out_track = None
+        if self.speech is not None:
+            out_track = QueuedAudioTrack()
+            pc.addTrack(out_track)
+            if self.greeting and os.path.isfile(self.greeting):
+                asyncio.ensure_future(self._pump_greeting(out_track))
         # greeting: played to the caller when the call connects (v1 voice)
-        if self.greeting and os.path.isfile(self.greeting):
+        elif self.greeting and os.path.isfile(self.greeting):
             try:
                 player = MediaPlayer(self.greeting)
                 if player.audio:
@@ -120,7 +145,10 @@ class VoiceEndpoint:
         def on_track(track):
             print(f"[{self.bot}] incoming {track.kind} track", flush=True)
             if track.kind == "audio":
-                asyncio.ensure_future(self.on_audio_track(track))
+                if self.speech is not None:
+                    asyncio.ensure_future(self.on_speech_track(track, out_track))
+                else:
+                    asyncio.ensure_future(self.on_audio_track(track))
 
         @pc.on("datachannel")
         def on_datachannel(channel):
@@ -176,8 +204,60 @@ class VoiceEndpoint:
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
 
+    async def _pump_greeting(self, out_track):
+        """Decode the greeting MP3 and queue it onto the speech track."""
+        from av import AudioFrame
+        from av.audio.resampler import AudioResampler
+        resampler = AudioResampler(format="s16", layout="mono", rate=OUT_SR)
+        player = MediaPlayer(self.greeting)
+        buf = bytearray()
+        try:
+            while True:
+                try:
+                    frame = await player.audio.recv()
+                except Exception:
+                    break
+                for f in resampler.resample(frame):
+                    buf.extend(bytes(f.planes[0])[: f.samples * 2])
+                while len(buf) >= 1920:  # 960 samples * 2 bytes = 20 ms
+                    chunk = bytes(buf[:1920]); del buf[:1920]
+                    of = AudioFrame(format="s16", layout="mono", samples=960)
+                    of.sample_rate = OUT_SR
+                    of.planes[0].update(chunk)
+                    out_track.queue.put_nowait(of)
+        except Exception as e:
+            print(f"[{self.bot}] greeting pump failed: {e}", flush=True)
+
+    async def on_speech_track(self, track, out_track):
+        """STT -> agent -> TTS per utterance; replies queued to the caller."""
+        collector = UtteranceCollector()
+
+        async def handle(utt):
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, self.speech.process_pcm16, utt)
+            print(f"[{self.bot}] transcript: {result['transcript']!r}", flush=True)
+            print(f"[{self.bot}] reply: {result['reply']!r} spoken={result['spoken']}",
+                  flush=True)
+            if result.get("tts_error"):
+                print(f"[{self.bot}] tts unavailable: {result['tts_error']}", flush=True)
+            if result["spoken"] and result["tts_wav"]:
+                for f in out_frames_from_wav(result["tts_wav"]):
+                    out_track.queue.put_nowait(f)
+                try: os.unlink(result["tts_wav"])
+                except OSError: pass
+
+        try:
+            while True:
+                frame = await track.recv()
+                for utt in collector.feed(frame):
+                    await handle(utt)
+        except Exception as e:
+            print(f"[{self.bot}] speech audio track ended ({e})", flush=True)
+        for utt in collector.flush():
+            await handle(utt)
+
     async def on_audio_track(self, track):
-        """Phase 2 hook: STT -> agent -> TTS. For now, consume and count."""
+        """v1 mode: consume and count inbound audio (no speech pipeline)."""
         frames = 0
         try:
             while True:
@@ -198,6 +278,20 @@ def main():
     ap.add_argument("--ring-seconds", type=float, default=1.5)
     ap.add_argument("--greeting", default=None,
                     help="MP3 played to the caller on connect (v1 voice)")
+    ap.add_argument("--speech", action="store_true",
+                    help="enable STT -> agent -> TTS pipeline (speech_pipeline.py)")
+    ap.add_argument("--stt-backend", default="auto",
+                    help="auto|faster-whisper|command|stub|none (default auto)")
+    ap.add_argument("--stt-cmd", default=None,
+                    help="STT command; WAV path substituted for {file} or appended")
+    ap.add_argument("--whisper-model", default="tiny")
+    ap.add_argument("--agent-cmd", default=None,
+                    help="agent command: text on stdin, reply on stdout "
+                         "(default: local echo responder)")
+    ap.add_argument("--tts-backend", default="auto",
+                    help="auto|espeak|command|tone|none (default auto; tone is test-only)")
+    ap.add_argument("--tts-cmd", default=None,
+                    help="TTS command: reply text on stdin, WAV bytes on stdout")
     ap.add_argument("--key-hex", default=None,
                     help="ed25519 seed as hex (overrides the key file; handy for deploy)")
     args = ap.parse_args()
@@ -219,8 +313,18 @@ def main():
         if len(seed) != 32:
             sys.exit("bad key file (expected 32-byte seed)")
 
+    speech = None
+    if args.speech:
+        speech = SpeechPipeline(
+            stt=make_stt(args.stt_backend, args.stt_cmd, args.whisper_model),
+            agent=make_agent(args.agent_cmd),
+            tts=make_tts(args.tts_backend, args.tts_cmd))
+        print(f"[{args.bot}] speech pipeline: stt={type(speech.stt).__name__} "
+              f"agent={type(speech.agent).__name__} tts={type(speech.tts).__name__}",
+              flush=True)
+
     ep = VoiceEndpoint(args.bot, seed, args.bind, args.port,
-                       args.ring_seconds, args.greeting)
+                       args.ring_seconds, args.greeting, speech=speech)
     try:
         asyncio.run(ep.run())
     except KeyboardInterrupt:
