@@ -1,98 +1,113 @@
 # Persistent service notes for mesh-voice
 
-Status: setup notes only. Live deploy is still blocked until the bot host
-is reachable on its tailnet (Tailscale tunnel approval for grokbot-box has
-not surfaced). Everything here was tested on loopback only (127.0.0.1).
+Reality-checked 2026-12-12 on this host (cue-51e0c7edd107, tailnet
+100.68.40.50). Deploy target is THIS host bound to its tailnet address
+only. grokbot-box (bino-grokbot-box, 100.116.93.127) is offline, last
+seen 45d ago: that is an external fact, not a code gap, and nothing here
+deploys to it.
 
-Goal: survive reboots and code updates without a hand-started `nohup`.
+## Engines (chosen defaults, installed in the project venv)
 
-## Before installing
+| Stage | Default engine | Version / model |
+|---|---|---|
+| STT | faster-whisper, local | 1.2.1, model `tiny` (Systran, downloaded to the HF cache on first use) |
+| TTS | Piper, local neural voice | piper-tts 1.9.1 (`venv/bin/piper`), voice `en_US-lessac-medium` 22050 Hz in `models/piper/` (gitignored, ~61 MB) |
+| Agent | documented local command | `./venv/bin/python local_agent.py` (stdin transcript -> stdout reply; deterministic local intents + echo, no hosted LLM) |
 
-1. Code + venv on the host (no GitHub push needed; copy/clone locally):
+Pinned in `requirements-speech.txt`:
+`faster-whisper==1.2.1`, `piper-tts==1.9.1` (pulls onnxruntime 1.32.0,
+ctranslate2 4.9.3). Espeak/command TTS and stub/tone test backends stay
+available behind `--tts-backend`/`--stt-backend` flags; `auto` now
+resolves to faster-whisper -> Piper, and the agent defaults to
+`local_agent.py`. Note: faster-whisper 1.2.1's own file decode passes a
+`metadata_errors` kwarg that current av rejects, so `FasterWhisperSTT`
+decodes audio to a 16 kHz float array itself before transcribing.
 
-   ```bash
-   cd /opt/mesh-voice            # or wherever the checkout lives
-   python3 -m venv venv
-   ./venv/bin/python -m pip install -r requirements.txt
-   # real speech-to-text only:
-   ./venv/bin/python -m pip install -r requirements-speech.txt
-   ```
-
-2. Bot identity. Preferred: a key file owned by the service user, mode 0600:
-
-   ```bash
-   # run as the service user; creates ~/.config/mesh-voice/<bot>.key + qr/<bot>.png
-   ./venv/bin/python gen_bot_qr.py --bot <id> --name "<Display Name>" --ip <tailnet-ip>
-   chmod 600 ~/.config/mesh-voice/<bot>.key
-   ```
-
-   Alternative for hosts where the service user has no usable home:
-   put only `MESH_VOICE_KEY_HEX=<64 hex chars>` in `/etc/mesh-voice.env`
-   (mode 0600, root-readable) and add `--key-hex ${MESH_VOICE_KEY_HEX}` to
-   `ExecStart` in the unit. Never commit that file; the key is the secret
-   half of the QR identity.
-
-3. Edit `mesh-voice.service`: `User=`, `WorkingDirectory=`, `--bot`,
-   `--bind` (the host tailnet IP the QR advertises), greeting path.
-   Speech-pipeline flags are shown commented in the unit.
-
-## Install (system service)
+Download the Piper voice (one time, needs network):
 
 ```bash
-sudo useradd --system --create-home meshvoice   # if the user does not exist
-sudo cp mesh-voice.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now mesh-voice
-sudo systemctl status mesh-voice
-journalctl -u mesh-voice -f        # logs (listening line, calls, transcripts)
-ss -ltnp | grep 10001              # listening check
+mkdir -p models/piper
+curl -fLO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
+curl -fLO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
+# (move the two files into models/piper/ if downloaded elsewhere)
 ```
 
-Behaviour: restarts on failure (5s backoff, 5 starts/minute cap), starts
-at boot, logs go to the journal. `ProtectHome=read-only` + strict system
-paths assume the checkout lives outside home directories (e.g. `/opt`);
-move the checkout, or drop those two lines, if it lives under `/home`.
-
-## User-service alternative
-
-If the tailnet IP belongs to your login session instead of a service
-user, run it as a user unit: copy the unit to `~/.config/systemd/user/`,
-remove `User=`, fix paths, then:
+## This host's bot identity
 
 ```bash
-loginctl enable-linger "$USER"     # keep it alive after logout
+./venv/bin/python gen_bot_qr.py --bot mesh-voice --name "Mesh Voice" --ip 100.68.40.50
+# key: ~/.config/mesh-voice/mesh-voice.key (mode 0600, already generated)
+# QR:  qr/mesh-voice.png (scan with Meshenger to add the contact)
+```
+
+## Service unit (this host, tailnet bind only)
+
+`mesh-voice.service` in this repo is a systemd *user* unit already
+pointing at this checkout and this host: `--bot mesh-voice --bind
+100.68.40.50 --greeting <checkout>/greeting.mp3 --speech` (real-engine
+defaults). An installed copy lives at
+`~/.config/systemd/user/mesh-voice.service`.
+
+Intended start (on a host shell with a working systemd user manager):
+
+```bash
 systemctl --user daemon-reload
-systemctl --user enable --now mesh-voice
+systemctl --user enable --now mesh-voice.service
+systemctl --user status mesh-voice.service
 journalctl --user -u mesh-voice -f
+loginctl enable-linger "$USER"   # optional: keep it after logout
 ```
 
-## Verify after install
+### Exercised 2026-12-12: two environment blockers, stated exactly
 
-1. `journalctl` shows `[<bot>] listening on <tailnet-ip>:10001`.
-2. From the phone: Meshenger shows the bot online (ping/pong proves the
-   signaling crypto), a call auto-answers and plays the greeting.
-3. Loopback-only regression check on the host (does not exercise the
-   tailnet bind):
+1. **systemd user manager unavailable in this agent environment:**
+   `systemctl --user daemon-reload` -> "Reload daemon failed: Process
+   org.freedesktop.systemd1 exited with status 1"; `enable --now` ->
+   "Failed to enable unit: Process org.freedesktop.systemd1 exited with
+   status 1". The unit file is installed and syntactically in place, but
+   cannot be enabled/started from here. No sudo/root workaround attempted.
+2. **Tailnet IP not bindable from this network namespace:**
+   `tailscale ip -4` reports 100.68.40.50 and `tailscale status` shows
+   this host, but there is no `tailscale0` interface in this namespace
+   (`ip addr` shows only eth0 169.254.0.21/30), and binding fails:
+   `OSError: [Errno 99] Cannot assign requested address` /
+   `could not bind on any address out of [('100.68.40.50', 10001)]`.
+   So the unit's ExecStart cannot succeed from the agent environment;
+   it should run in the host network namespace where Tailscale assigns
+   the address. Tailscale also reports a network health warning.
 
-   ```bash
-   ./venv/bin/python test_phone.py --bot-pubkey <bot pubkey hex> --host 127.0.0.1
-   ```
+### What was exercised instead (same command, loopback bind)
+
+The identical endpoint command with `--bind 127.0.0.1` (bot `mesh-voice`,
+key file, `--speech` with default real backends) starts with
+`stt=FasterWhisperSTT agent=CommandAgent(local_agent.py) tts=PiperTTS`
+and passes `test_phone.py` (PASS, exit 0). It was stopped after the
+smoke; it is not left running as a fake "tailnet service".
+
+## Verify
+
+```bash
+./venv/bin/python test_pipeline.py      # offline stub gate: PASS 12/12
+./venv/bin/python test_real_smoke.py    # Piper -> whisper tiny -> local agent -> Piper
+./venv/bin/python test_phone.py --bot-pubkey <bot pubkey> --host 127.0.0.1
+# phone: Meshenger contact "Mesh Voice" online -> Call -> greeting, then speak
+```
+
+Real-engine smoke result 2026-12-12: caller sentence spoken by Piper,
+transcribed by faster-whisper tiny as "Hello, mesh voice. This is a
+real engine test.", local agent replied, Piper spoke the reply
+(22050 Hz mono WAV). `test_phone.py` sends no microphone audio, so live
+caller speech into `on_speech_track()` is covered by feeding synthetic
+frames (`test_pipeline.py`) plus the real-engine file round trip, not
+yet by a human phone call over the tailnet.
 
 ## Update / rollback
 
 ```bash
-git pull                            # in the checkout
-./venv/bin/python -m pip install -r requirements.txt
-sudo systemctl restart mesh-voice
+git pull
+./venv/bin/python -m pip install -r requirements.txt -r requirements-speech.txt
+systemctl --user restart mesh-voice.service
 ```
 
-Rollback is `git checkout <previous-commit>` + restart. Sessions drop on
-restart; no state is stored outside the key file and QR index.
-
-## Known limits
-
-- One bot process per bind IP/port. Run separate units (different
-  `--bot`/`--port`) for separate bots on one host.
-- Real conversation needs a real STT engine and TTS engine on the host
-  (see README "Honest gaps"); `--speech` with the defaults falls back to
-  the local echo agent and reports unavailable backends in the journal.
+Rollback: `git checkout <previous-commit>` + restart. No state outside
+the key file, QR, piper model, and HF whisper cache.

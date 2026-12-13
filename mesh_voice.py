@@ -287,11 +287,14 @@ def main():
     ap.add_argument("--whisper-model", default="tiny")
     ap.add_argument("--agent-cmd", default=None,
                     help="agent command: text on stdin, reply on stdout "
-                         "(default: local echo responder)")
+                         "(default: local_agent.py)")
     ap.add_argument("--tts-backend", default="auto",
                     help="auto|espeak|command|tone|none (default auto; tone is test-only)")
     ap.add_argument("--tts-cmd", default=None,
                     help="TTS command: reply text on stdin, WAV bytes on stdout")
+    ap.add_argument("--piper-model", default=None,
+                    help="Piper voice .onnx (default: $MESH_VOICE_PIPER_MODEL or models/piper/*.onnx)")
+    ap.add_argument("--piper-bin", default=None, help="piper binary (default: venv/PATH)")
     ap.add_argument("--key-hex", default=None,
                     help="ed25519 seed as hex (overrides the key file; handy for deploy)")
     args = ap.parse_args()
@@ -318,7 +321,8 @@ def main():
         speech = SpeechPipeline(
             stt=make_stt(args.stt_backend, args.stt_cmd, args.whisper_model),
             agent=make_agent(args.agent_cmd),
-            tts=make_tts(args.tts_backend, args.tts_cmd))
+            tts=make_tts(args.tts_backend, args.tts_cmd,
+                         args.piper_model, args.piper_bin))
         print(f"[{args.bot}] speech pipeline: stt={type(speech.stt).__name__} "
               f"agent={type(speech.agent).__name__} tts={type(speech.tts).__name__}",
               flush=True)

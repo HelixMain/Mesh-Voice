@@ -8,9 +8,11 @@ with none of them installed:
          a command (WAV path appended, transcript on stdout), or a stub.
   Agent  a command (text in on stdin, reply out on stdout), or a local
          echo responder when no agent command is configured.
-  TTS    a command (text in on stdin, WAV bytes out on stdout),
-         espeak-ng/espeak if found on PATH, or a tone generator used
-         only for local smoke tests (it is not speech).
+  TTS    Piper (local neural voice; binary from the venv, voice model
+         under models/piper/ or $MESH_VOICE_PIPER_MODEL) by default when
+         available, then a command (text in on stdin, WAV bytes out on
+         stdout), then espeak-ng/espeak if found on PATH, or a tone
+         generator used only for local smoke tests (it is not speech).
 
 Utterances are expected as 16 kHz mono s16 WAV (write_wav/read_wav helpers
 below). Run a demo with:  speech_pipeline.py --demo-text "hello" --tts tone
@@ -116,8 +118,32 @@ class FasterWhisperSTT:
             self._model = WhisperModel(self.model_name, device=self.device,
                                        compute_type=self.compute_type)
         return self._model
+    @staticmethod
+    def _decode_16k(wav_path):
+        """Decode any audio file to a float32 16 kHz mono numpy array.
+
+        Done here (instead of faster-whisper's file path) because
+       iteps newer av versions reject the metadata_errors kwarg that
+        faster-whisper 1.2.1 passes to av.open().
+        """
+        import av
+        import numpy as np
+        from av.audio.resampler import AudioResampler
+        resampler = AudioResampler(format="flt", layout="mono", rate=TARGET_SR)
+        chunks = []
+        with av.open(str(wav_path)) as container:
+            for frame in container.decode(audio=0):
+                for f in resampler.resample(frame):
+                    chunks.append(f.to_ndarray().reshape(-1).copy())
+            for f in resampler.resample(None):
+                chunks.append(f.to_ndarray().reshape(-1).copy())
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        return np.concatenate(chunks).astype(np.float32)
+
     def transcribe(self, wav_path):
-        segments, _info = self._load().transcribe(str(wav_path), beam_size=1)
+        audio = self._decode_16k(wav_path)
+        segments, _info = self._load().transcribe(audio, beam_size=1)
         return " ".join(s.text.strip() for s in segments).strip()
 
 
@@ -164,7 +190,14 @@ class CommandAgent:
 
 
 def make_agent(cmd=None):
-    return CommandAgent(cmd) if cmd else EchoAgent()
+    """Default agent: the documented local command (local_agent.py).
+    EchoAgent remains available to tests via its own class."""
+    if cmd:
+        return CommandAgent(cmd)
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_agent.py")
+    if os.path.isfile(local):
+        return CommandAgent([sys.executable, local])
+    return EchoAgent()
 
 
 # ---------- TTS backends ----------
@@ -213,7 +246,63 @@ class EspeakTTS:
             raise RuntimeError(f"{self.binary} failed ({out.returncode}): {out.stderr[:500]}")
 
 
-def make_tts(name="auto", cmd=None):
+def find_piper_binary(explicit=None):
+    if explicit:
+        return explicit
+    found = shutil.which("piper")
+    if found:
+        return found
+    venv_bin = os.path.join(os.path.dirname(sys.executable), "piper")
+    return venv_bin if os.path.isfile(venv_bin) else None
+
+
+def find_piper_model(explicit=None):
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    env_model = os.environ.get("MESH_VOICE_PIPER_MODEL")
+    if env_model:
+        candidates.append(env_model)
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates += sorted(
+        os.path.join(here, "models", "piper", f)
+        for f in os.listdir(os.path.join(here, "models", "piper"))
+        if f.endswith(".onnx")) if os.path.isdir(os.path.join(here, "models", "piper")) else []
+    share = os.path.expanduser("~/.local/share/piper")
+    if os.path.isdir(share):
+        candidates += sorted(os.path.join(share, f) for f in os.listdir(share)
+                             if f.endswith(".onnx"))
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    raise RuntimeError(
+        "no Piper voice model found: download one into models/piper/ (see "
+        "SERVICE.md), e.g. en_US-lessac-medium.onnx from "
+        "https://huggingface.co/rhasspy/piper-voices, or set "
+        "MESH_VOICE_PIPER_MODEL")
+
+
+class PiperTTS:
+    """Local neural TTS via the piper binary (text stdin -> WAV file)."""
+    def __init__(self, binary=None, model=None):
+        self.binary = find_piper_binary(binary)
+        if not self.binary:
+            raise RuntimeError("piper binary not found (pip install piper-tts "
+                               "into the project venv)")
+        self.model = find_piper_model(model)
+
+    def synthesize(self, text, out_wav):
+        out = subprocess.run([self.binary, "--model", self.model,
+                              "--output-file", str(out_wav)],
+                             input=(text or "").encode(), capture_output=True,
+                             timeout=300)
+        if out.returncode != 0:
+            raise RuntimeError(f"piper failed ({out.returncode}): "
+                               f"{out.stderr.decode(errors='replace')[:500]}")
+        read_wav(out_wav)  # validate mono 16-bit WAV
+
+
+def make_tts(name="auto", cmd=None, piper_model=None, piper_bin=None):
     name = (name or "auto").lower()
     if name == "tone":
         return ToneTTS()
@@ -224,8 +313,14 @@ def make_tts(name="auto", cmd=None):
         return UnavailableTTS()
     if name == "espeak":
         return EspeakTTS()
+    if name == "piper":
+        return PiperTTS(binary=piper_bin, model=piper_model)
     if cmd:
         return CommandTTS(cmd)
+    try:
+        return PiperTTS(binary=piper_bin, model=piper_model)
+    except Exception:
+        pass
     try:
         return EspeakTTS()
     except RuntimeError:
@@ -377,17 +472,22 @@ def main(argv=None):
     ap.add_argument("--stt-cmd", default=None)
     ap.add_argument("--whisper-model", default="tiny")
     ap.add_argument("--agent-cmd", default=None,
-                    help="command: transcript on stdin, reply on stdout (default: local echo)")
-    ap.add_argument("--tts-backend", default="auto", help="auto|espeak|command|tone|none")
+                    help="command: transcript on stdin, reply on stdout "
+                     "(default: local_agent.py)")
+    ap.add_argument("--tts-backend", default="auto",
+                    help="auto|piper|espeak|command|tone|none (auto: piper, then espeak)")
     ap.add_argument("--tts-cmd", default=None,
                     help="command: reply text on stdin, WAV bytes on stdout")
+    ap.add_argument("--piper-model", default=None,
+                    help="Piper voice .onnx (default: $MESH_VOICE_PIPER_MODEL or models/piper/*.onnx)")
+    ap.add_argument("--piper-bin", default=None, help="piper binary (default: venv/PATH)")
     ap.add_argument("--out", default=None, help="write reply WAV here")
     args = ap.parse_args(argv)
 
     pipe = SpeechPipeline(
         stt=make_stt(args.stt_backend, args.stt_cmd, args.whisper_model),
         agent=make_agent(args.agent_cmd),
-        tts=make_tts(args.tts_backend, args.tts_cmd))
+        tts=make_tts(args.tts_backend, args.tts_cmd, args.piper_model, args.piper_bin))
     if args.demo_text is not None:
         result = {"transcript": args.demo_text, "reply": pipe.agent.reply(args.demo_text),
                   "tts_wav": None, "spoken": False}

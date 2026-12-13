@@ -1,5 +1,8 @@
-# Persistent-service unit for mesh-voice. See SERVICE.md for setup steps.
-# Edit the paths/IP below for the target host before installing.
+# Persistent user service for mesh-voice on THIS host (cue-51e0c7edd107).
+# Reality-checked 2026-12-12: see SERVICE.md for install steps and for the
+# two environment blockers found here (no systemd user manager in the agent
+# environment; tailnet IP not assignable from this network namespace).
+# Binds the tailnet address only. NOT grokbot-box (offline 45d).
 
 [Unit]
 Description=Meshenger-compatible voice endpoint for bots (mesh-voice)
@@ -8,28 +11,23 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=meshvoice
-WorkingDirectory=/opt/mesh-voice
-EnvironmentFile=-/etc/mesh-voice.env
-# Preferred: key file at ~/.config/mesh-voice/<bot>.key (mode 0600, owned by
-# the service user), so no --key-hex is needed. See SERVICE.md for the
-# environment-file variant.
-ExecStart=/opt/mesh-voice/venv/bin/python /opt/mesh-voice/mesh_voice.py \
-    --bot grok-bot \
-    --bind 100.109.5.90 \
+WorkingDirectory=/var/lib/openbot/OpenBot/Agents/agent-d294c863-22a1-471e-bcf3-b47a5a25daa0/business/repos/mesh-voice
+EnvironmentFile=-%h/.config/mesh-voice/env
+# Real local engines by default: faster-whisper STT (tiny model, cached on
+# first use), Piper TTS (models/piper/en_US-lessac-medium.onnx), and the
+# documented local agent command (local_agent.py, no hosted LLM).
+ExecStart=/var/lib/openbot/OpenBot/Agents/agent-d294c863-22a1-471e-bcf3-b47a5a25daa0/business/repos/mesh-voice/venv/bin/python /var/lib/openbot/OpenBot/Agents/agent-d294c863-22a1-471e-bcf3-b47a5a25daa0/business/repos/mesh-voice/mesh_voice.py \
+    --bot mesh-voice \
+    --bind 100.68.40.50 \
     --port 10001 \
-    --greeting /opt/mesh-voice/greeting.mp3
-# To enable the speech pipeline, append e.g.:
-#     --speech --stt-backend faster-whisper --tts-backend espeak
-# (needs: pip install -r requirements-speech.txt, plus a TTS engine)
+    --greeting /var/lib/openbot/OpenBot/Agents/agent-d294c863-22a1-471e-bcf3-b47a5a25daa0/business/repos/mesh-voice/greeting.mp3 \
+    --speech
 Restart=on-failure
 RestartSec=5
 StartLimitIntervalSec=60
 StartLimitBurst=5
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

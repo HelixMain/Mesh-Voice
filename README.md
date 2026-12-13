@@ -26,7 +26,7 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 
 - `gen_bot_qr.py` — per-bot keypair + QR (`qr/<bot>.png`)
 - `mesh_crypto.py` — Meshenger signaling crypto + framing (mirrors `Crypto.kt`, `PacketReader`/`PacketWriter`)
-- `mesh_voice.py` — the endpoint: `--bot grok-bot --bind <tailnet-ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]`
+- `mesh_voice.py` — the endpoint: `--bot mesh-voice --bind <tailnet-ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]`
 - `test_phone.py` — simulated Meshenger caller (aiortc + same crypto) for testing
 - `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
 - `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
@@ -42,15 +42,16 @@ mono), transcribed, answered, synthesized to WAV, and queued onto a
 persistent outbound audio track. Enable it on the endpoint with
 `--speech`; backends are commands/engines you choose:
 
-- **STT**: `--stt-backend faster-whisper` (optional, `requirements-speech.txt`),
-  `--stt-backend command --stt-cmd "<cmd> {file}"` (transcript on stdout), or
-  `stub` for tests. Default `auto` uses faster-whisper if installed.
+- **STT**: faster-whisper `tiny` by default (`--stt-backend auto`, needs
+  `requirements-speech.txt`); `--stt-backend command --stt-cmd "<cmd> {file}"`
+  (transcript on stdout) or `stub` for tests stay behind flags.
 - **Agent**: `--agent-cmd "<cmd>"` (transcript on stdin, reply on stdout).
-  Default is a local echo responder, so a bare `--speech` run is a loopback
-  demo, not a brain.
-- **TTS**: `--tts-backend espeak`, `--tts-backend command --tts-cmd "<cmd>"`
-  (reply text on stdin, WAV bytes on stdout, e.g. a piper wrapper), or
-  `tone` (test-only beep, not speech).
+  Default is the documented local command `local_agent.py` (deterministic
+  local intents + echo, no hosted LLM); swap `--agent-cmd` for a real brain.
+- **TTS**: Piper by default (`--tts-backend auto` finds the venv `piper`
+  binary + `models/piper/*.onnx`, see SERVICE.md); `--tts-backend espeak`,
+  `--tts-backend command --tts-cmd "<cmd>"` (reply text on stdin, WAV bytes
+  on stdout), or `tone` (test-only beep, not speech) stay behind flags.
 - Offline demo: `./venv/bin/python speech_pipeline.py --demo-text "hello" --tts-backend tone`
 
 By default (no `--speech`) the endpoint keeps v1 behaviour: greeting MP3
@@ -71,21 +72,28 @@ only, inbound audio counted, not transcribed.
   16 kHz → 48 kHz frame conversion, queued track). Note: `test_phone.py`
   sends no microphone audio, so live utterance handling is covered by
   `test_pipeline.py` frame feeding, not by a real caller.
+- 2026-12-12 real-engine smoke (`test_real_smoke.py`): Piper spoke a test
+  sentence -> faster-whisper `tiny` transcribed it -> `local_agent.py`
+  replied -> Piper spoke the reply. PASS. Versions: faster-whisper 1.2.1,
+  piper-tts 1.9.1, voice en_US-lessac-medium.
 
 ## Honest gaps
 
 - **Real-phone/tailnet media unverified**: on loopback (127.0.0.1) ICE/DTLS
   completes and `test_phone.py` passes. A real Meshenger call over the
-  tailnet (grokbot-box) is still the deploy-day check.
-- **Speech backends not picked/installed on this host**: the pipeline is
-  built locally, but no real STT/TTS/agent engine is wired in yet.
-  faster-whisper is the STT pick (optional install); the previously noted
-  `/opt/hatch/bin/tts` is not present on this host, so TTS is espeak,
-  piper-via-command, or your `--tts-cmd`. The agent brain still needs a
-  choice (`--agent-cmd`; DeepSeek via vault was noted for HelixMain).
-- **Deploy blocked**: needs the Tailscale tunnel approval for grokbot-box
-  (still not surfacing). When it opens: copy `mesh_voice.py`,
-  `mesh_crypto.py`, the key, and run with `--bind 100.109.5.90`.
+  tailnet is still the deploy-day check. Deploy target is this host
+  (cue-51e0c7edd107, tailnet 100.68.40.50), not grokbot-box, which shows
+  offline last seen 45d ago (external fact, not a code gap).
+- **Speech is real but the brain is local-only**: STT/TTS defaults are the
+  real faster-whisper/Piper engines above. The agent defaults to
+  `local_agent.py`; wire a real brain with `--agent-cmd`. There is no
+  espeak on this host and `/opt/hatch/bin/tts` is absent; both remain
+  optional fallbacks.
+- **Service bind blocked in the agent environment**: the systemd user
+  manager is unreachable here and 100.68.40.50 is not assignable from
+  this namespace (`Errno 99`), although `tailscale ip` reports it. See
+  SERVICE.md for exact errors; the unit targets this host's tailnet
+  address only and was exercised on loopback instead.
 
 ## Add a bot
 

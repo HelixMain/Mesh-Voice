@@ -1,6 +1,8 @@
-# Optional real speech-to-text. Core requirements stay in requirements.txt.
+# Real local speech engines. Core requirements stay in requirements.txt.
 # Install with: ./venv/bin/python -m pip install -r requirements-speech.txt
-# TTS engines are NOT pip packages here (espeak-ng/system binary, piper, or
-# your own --tts-cmd); the pipeline talks to them as commands.
+# STT: faster-whisper (tiny model, downloaded on first use).
+# TTS: piper-tts binary; a voice model (.onnx) is separate, see SERVICE.md.
+# espeak/command TTS fallbacks need no extra pip packages.
 -r requirements.txt
-faster-whisper
+faster-whisper==1.2.1
+piper-tts==1.9.1
