@@ -15,6 +15,14 @@ The voice endpoint needs the secret key to decrypt incoming signaling.
 
 Usage:
     gen_bot_qr.py --bot grok-bot --name "Grok Bot" --ip 100.109.5.90 [--ip ...]
+    gen_bot_qr.py --bot grok-bot --name "Grok Bot" --ip ... --manifest \
+        [--agent-id <id>] [--nostr-pubkey <secp256k1 x-only hex>] [--relay <wss://...>]
+
+--manifest additionally writes qr/<bot>-manifest.png + qr/<bot>-manifest.json:
+the signed HELIX Contact Manifest v1 (contact_manifest.py, blueprint J07-J10).
+The legacy Meshenger QR above is unchanged either way. The manifest issuer is
+this bot's Meshenger Ed25519 key; an optional --nostr-pubkey is bound as a
+separate secp256k1 binding, never derived from the Ed25519 seed (J08/J12).
 """
 
 import argparse
@@ -22,12 +30,18 @@ import json
 import os
 import stat
 import sys
+import time
 
 import qrcode
 from nacl.signing import SigningKey
 
 CONFIG_DIR = os.path.expanduser("~/.config/mesh-voice")
 QR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr")
+
+
+def meshenger_contact(name: str, pub_hex: str, addresses) -> dict:
+    """Legacy Meshenger QR payload: exactly these 3 keys, app-parsed."""
+    return {"name": name, "public_key": pub_hex, "addresses": list(addresses)}
 
 
 def load_or_create_keypair(bot):
@@ -53,15 +67,19 @@ def main():
     ap.add_argument("--name", required=True, help="display name shown in the app")
     ap.add_argument("--ip", required=True, action="append",
                     help="reachable IP address (repeatable); the Meshenger app connects to these on TCP 10001")
+    ap.add_argument("--manifest", action="store_true",
+                    help="also write the signed HELIX contact manifest QR + JSON")
+    ap.add_argument("--agent-id", default=None, help="manifest agent_id (default: --bot)")
+    ap.add_argument("--nostr-pubkey", default=None,
+                    help="external Nostr secp256k1 x-only pubkey hex to bind separately (never derived)")
+    ap.add_argument("--relay", action="append", default=[], help="Nostr relay URL (repeatable)")
+    ap.add_argument("--expiry-days", type=int, default=90, help="manifest validity in days")
+    ap.add_argument("--discovery-url", default="", help="optional https discovery URL in the manifest")
     args = ap.parse_args()
 
-    _, pub_hex = load_or_create_keypair(args.bot)
+    sk, pub_hex = load_or_create_keypair(args.bot)
 
-    contact = {
-        "name": args.name,
-        "public_key": pub_hex,
-        "addresses": args.ip,
-    }
+    contact = meshenger_contact(args.name, pub_hex, args.ip)
     payload = json.dumps(contact, separators=(",", ":"))
 
     os.makedirs(QR_DIR, exist_ok=True)
@@ -70,6 +88,21 @@ def main():
     img.save(out)
     print(f"QR written to {out}", file=sys.stderr)
     print(payload)
+
+    if args.manifest:
+        from contact_manifest import build_manifest, encode_qr_payload
+        seed = bytes(sk)[:32]
+        manifest = build_manifest(
+            seed, agent_id=args.agent_id or args.bot, name=args.name,
+            addresses=args.ip, expiry=int(time.time()) + args.expiry_days * 86400,
+            nostr_pubkey_hex=args.nostr_pubkey, relays=args.relay,
+            discovery_url=args.discovery_url)
+        mjson = os.path.join(QR_DIR, f"{args.bot}-manifest.json")
+        with open(mjson, "w") as f:
+            json.dump(manifest, f, indent=2)
+        mpng = os.path.join(QR_DIR, f"{args.bot}-manifest.png")
+        qrcode.make(encode_qr_payload(manifest), box_size=10, border=4).save(mpng)
+        print(f"signed manifest QR written to {mpng} + {mjson}", file=sys.stderr)
 
 
 if __name__ == "__main__":

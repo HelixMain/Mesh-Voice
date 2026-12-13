@@ -24,13 +24,15 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 
 ## Files
 
-- `gen_bot_qr.py` — per-bot keypair + QR (`qr/<bot>.png`)
+- `gen_bot_qr.py` — per-bot keypair + QR (`qr/<bot>.png`); `--manifest` also writes the signed contact-manifest QR/JSON (see below)
+- `contact_manifest.py` — HELIX Contact Manifest v1: signed, expiring, offline-QR contact card (blueprint section J); `python contact_manifest.py <manifest.json>` verifies one
 - `mesh_crypto.py` — Meshenger signaling crypto + framing (mirrors `Crypto.kt`, `PacketReader`/`PacketWriter`)
 - `mesh_voice.py` — the endpoint: `--bot mesh-voice --bind <ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]` (`--bind` defaults to `$MESH_VOICE_BIND` or `127.0.0.1`; use the tailnet IP only on the host that owns it, see SERVICE.md)
 - `run-service.sh` — local detached runner (setsid/nohup + pidfile + log), no systemd needed: `./run-service.sh start|status|stop`
 - `test_phone.py` — simulated Meshenger caller (aiortc + same crypto) for testing
 - `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
 - `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
+- `test_contact_manifest.py` — offline tests for the signed contact manifest and curve separation (no network)
 - `requirements.txt` / `requirements-speech.txt` — core deps / optional faster-whisper STT
 - `mesh-voice.service` + `SERVICE.md` — persistent service notes: local runner on this host now, systemd unit on the host that owns the tailnet IP
 - `venv/` — Python env (aiortc, pynacl, qrcode, pillow, numpy); create with `python3 -m venv venv && ./venv/bin/python -m pip install -r requirements.txt`
@@ -105,3 +107,36 @@ only, inbound audio counted, not transcribed.
 ./venv/bin/python gen_bot_qr.py --bot <id> --name "<Display Name>" --ip <tailnet-ip>
 # hand the user qr/<id>.png to scan; run mesh_voice.py --bot <id> --bind <tailnet-ip>
 ```
+
+## Signed contact manifest (blueprint section J)
+
+`gen_bot_qr.py --manifest` additionally writes `qr/<bot>-manifest.png` +
+`qr/<bot>-manifest.json`: a signed HELIX Contact Manifest v1 (version,
+agent_id, name, owner/tenant, card_id + acting_hash, expiry, issuer pubkey +
+signature, key bindings, transports, voice/video abilities). The offline QR
+payload is `helix-contact-manifest:v1:<base64url>` — separate from, and never
+replacing, the legacy Meshenger QR (`{"name","public_key","addresses"}`, which
+the Meshenger app parses exactly; unchanged).
+
+**Curve separation (J08/J12):** the manifest issuer is the bot's Meshenger
+**Ed25519** key. A Nostr key is **secp256k1** and is only ever *bound* when
+supplied externally (`--nostr-pubkey <x-only hex>`) as its own binding entry —
+never derived from or converted from the Ed25519 seed. Verification fails
+closed on: bad signature, expired manifest, wrong issuer curve, a binding
+whose protocol/curve pair mismatches (`meshenger`↔`ed25519`,
+`nostr`↔`secp256k1`), the same pubkey bytes under two curves, a bad binding
+proof, non-IP meshenger addresses, non-https discovery URLs, secret fields,
+or capabilities beyond `contact_discovery` (a scan grants no purchase or
+other authority). A binding proof is the issuer's Ed25519 signature over the
+binding statement; for an external Nostr key it proves the issuer *claims*
+that key for this agent_id — it does not prove possession of the Nostr secret.
+
+```bash
+./venv/bin/python gen_bot_qr.py --bot mesh-voice --name "Mesh Voice" --ip 127.0.0.1 \
+  --manifest [--nostr-pubkey <secp256k1 x-only hex>] [--relay wss://...]
+./venv/bin/python test_contact_manifest.py   # 19 checks, offline
+```
+
+Honest gap: the real-device LAN proof (T06/T10 — a physical Meshenger phone
+calling this endpoint WAN-free on a LAN) is still unverified; it needs a
+physical phone + LAN setup. Loopback `test_phone.py` remains the local proof.
