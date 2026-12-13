@@ -13,6 +13,7 @@
 #   MESH_VOICE_BOT    bot id    (default: mesh-voice)
 #   MESH_VOICE_LOG    log file  (default: <repo>/mesh-voice.log)
 #   MESH_VOICE_PIDFILE pidfile  (default: <repo>/mesh-voice.pid)
+#   MESH_VOICE_LAYER2=1         also answer Agent-Mesh-style relay calls
 # For the tailnet deployment use mesh-voice.service on the host that
 # owns the tailnet IP instead (see SERVICE.md).
 set -u
@@ -62,9 +63,11 @@ case "$ACTION" in
         exit 0
     fi
     rm -f "$PIDFILE"
+    LAYER2_ARGS=""
+    if [ "${MESH_VOICE_LAYER2:-}" = "1" ]; then LAYER2_ARGS="--layer2"; fi
     setsid nohup ./venv/bin/python mesh_voice.py \
         --bot "$BOT" --bind "$BIND" --port "$PORT" \
-        --greeting greeting.mp3 --speech \
+        --greeting greeting.mp3 --speech $LAYER2_ARGS \
         >>"$LOG" 2>&1 </dev/null &
     echo $! >"$PIDFILE"
     # Wait up to 15s for the endpoint to announce it is listening

@@ -23,6 +23,11 @@ reply is queued onto a persistent outbound audio track. Without it,
 v1 behaviour applies: the greeting MP3 is played and inbound audio is
 only counted.
 
+Layer 2 (Agent-Mesh way, optional --layer2): also answers
+kind-1059/NIP-44 relay calls from MKD-20-discovered peers using a
+separate secp256k1 key (nostr_layer2.py); Meshenger identity and
+the TCP door above are unchanged. See README "Access layers".
+
 Usage:
     mesh_voice.py --bot grok-bot --bind 100.109.5.90 [--port 10001]
 Key: ~/.config/mesh-voice/<bot>.key (created by gen_bot_qr.py)
@@ -33,6 +38,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.contrib.media import MediaPlayer
@@ -54,6 +60,14 @@ from mesh_crypto import (
     encrypt_message,
     public_key_from_seed,
     read_frame,
+)
+
+from nostr_layer2 import (
+    Layer2CallEndpoint,
+    build_announcement,
+    build_auth_event,
+    load_or_create_nostr_key,
+    pubkey_hex,
 )
 
 CONFIG_DIR = os.path.expanduser("~/.config/mesh-voice")
@@ -300,6 +314,18 @@ def main():
     ap.add_argument("--piper-bin", default=None, help="piper binary (default: venv/PATH)")
     ap.add_argument("--key-hex", default=None,
                     help="ed25519 seed as hex (overrides the key file; handy for deploy)")
+    ap.add_argument("--layer2", action="store_true",
+                    help="also answer Agent-Mesh-style calls: kind-1059 "
+                         "relay signalling + MKD-20 discovery (nostr_layer2.py)")
+    ap.add_argument("--relay", action="append", default=None,
+                    help="relay URL (repeatable; default primal + nos.lol, "
+                         "the Agent-Mesh defaults)")
+    ap.add_argument("--no-announce", action="store_true",
+                    help="with --layer2, do not publish MKD-20 discovery announcements")
+    ap.add_argument("--nostr-key-hex", default=None,
+                    help="secp256k1 secret for Layer 2 as hex (overrides "
+                         "~/.config/mesh-voice/<bot>.nostr.key; must differ "
+                         "from the Ed25519 seed)")
     args = ap.parse_args()
 
     if args.key_hex:
@@ -332,8 +358,133 @@ def main():
 
     ep = VoiceEndpoint(args.bot, seed, args.bind, args.port,
                        args.ring_seconds, args.greeting, speech=speech)
+
+    async def serve():
+        tasks = [ep.run()]
+        if args.layer2:
+            from websockets.asyncio.client import connect as ws_connect
+            if args.nostr_key_hex:
+                try:
+                    nostr_sk = bytes.fromhex(args.nostr_key_hex)
+                except ValueError:
+                    sys.exit("bad --nostr-key-hex (expected 64 hex chars)")
+                if len(nostr_sk) != 32 or nostr_sk == seed:
+                    sys.exit("bad --nostr-key-hex (32 bytes, must differ from Ed25519 seed)")
+            else:
+                nostr_sk = load_or_create_nostr_key(
+                    os.path.join(CONFIG_DIR, f"{args.bot}.nostr.key"),
+                    forbidden_seed=seed)
+            relays = args.relay or ["wss://relay.primal.net", "wss://nos.lol"]
+            sockets = set()
+
+            async def send_event(event):
+                for ws in list(sockets):
+                    try:
+                        await ws.send(json.dumps(["EVENT", event]))
+                    except Exception:
+                        pass
+
+            def out_track_factory(pc):
+                if ep.speech is not None:
+                    track = QueuedAudioTrack()
+                    if ep.greeting and os.path.isfile(ep.greeting):
+                        asyncio.ensure_future(ep._pump_greeting(track))
+                    return track
+                if ep.greeting and os.path.isfile(ep.greeting):
+                    try:
+                        player = MediaPlayer(ep.greeting)
+                        if player.audio:
+                            pc.addTrack(player.audio)
+                            player._voice_pc = pc
+                            ep._players.append(player)
+                    except Exception as e:
+                        print(f"[{ep.bot}] layer2 greeting failed: {e}", flush=True)
+                return None
+
+            async def audio_handler(track, out_track):
+                if ep.speech is not None:
+                    await ep.on_speech_track(track, out_track)
+                else:
+                    await ep.on_audio_track(track)
+
+            adapter_holder = [None]
+
+            def data_handler(channel):
+                @channel.on("message")
+                def on_message(message):
+                    try:
+                        o = json.loads(message)
+                    except ValueError:
+                        return
+                    print(f"[{ep.bot}] layer2 datachannel: {o}", flush=True)
+                    ad = adapter_holder[0]
+                    if o.get("state_change") == "hangup" and ad is not None and ad.pc is not None:
+                        asyncio.ensure_future(ad.pc.close())
+
+            adapter = Layer2CallEndpoint(
+                ep.bot, nostr_sk, send_event,
+                out_track_factory=out_track_factory,
+                audio_handler=audio_handler, data_handler=data_handler)
+            adapter_holder[0] = adapter
+            print(f"[{ep.bot}] layer2 on: nostr_pub={adapter.pubkey} "
+                  f"relays={relays} announce={not args.no_announce}", flush=True)
+
+            async def announce_now():
+                ev = build_announcement(nostr_sk, ep.bot, relays)
+                await send_event(ev)
+
+            async def relay_loop(url):
+                backoff = 2.0
+                sub = f"mv-{ep.bot}"
+                answered = set()
+                while True:
+                    ws = None
+                    try:
+                        async with ws_connect(url, open_timeout=15) as ws:
+                            sockets.add(ws)
+                            backoff = 2.0
+                            print(f"[{ep.bot}] layer2 relay connected {url}", flush=True)
+                            since = int(time.time()) - 300
+                            await ws.send(json.dumps(
+                                ["REQ", sub, {"kinds": [1059], "#p": [adapter.pubkey],
+                                              "since": since}]))
+                            if not args.no_announce:
+                                ev = build_announcement(nostr_sk, ep.bot, relays)
+                                await ws.send(json.dumps(["EVENT", ev]))
+                            async for raw in ws:
+                                try:
+                                    msg = json.loads(raw)
+                                except ValueError:
+                                    continue
+                                if msg[0] == "AUTH" and isinstance(msg[1], str):
+                                    if msg[1] in answered:
+                                        continue
+                                    answered.add(msg[1])
+                                    auth = build_auth_event(nostr_sk, url, msg[1])
+                                    await ws.send(json.dumps(["AUTH", auth]))
+                                elif msg[0] == "EVENT" and len(msg) > 2 and msg[1] == sub:
+                                    asyncio.ensure_future(adapter.handle_event(msg[2]))
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        print(f"[{ep.bot}] layer2 relay {url} error: {e}", flush=True)
+                    finally:
+                        if ws is not None:
+                            sockets.discard(ws)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 1.5, 30.0)
+
+            tasks.extend(relay_loop(u) for u in relays)
+            if not args.no_announce:
+                async def announce_loop():
+                    while True:
+                        await asyncio.sleep(60)
+                        await announce_now()
+                tasks.append(announce_loop())
+        await asyncio.gather(*tasks)
+
     try:
-        asyncio.run(ep.run())
+        asyncio.run(serve())
     except KeyboardInterrupt:
         pass
 

@@ -3,3 +3,4 @@ PyNaCl
 qrcode
 Pillow
 numpy
+websockets

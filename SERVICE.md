@@ -123,6 +123,22 @@ key file, `--speech` with default real backends) starts with
 `stt=FasterWhisperSTT agent=CommandAgent(local_agent.py) tts=PiperTTS`
 and passes `test_phone.py` (PASS, exit 0).
 
+
+## Layer 2 (`--layer2`, Agent-Mesh way)
+
+Optional second door in the same process (see README "Access
+layers"): `--layer2 [--relay wss://...] [--no-announce]
+[--nostr-key-hex ...]`. It uses its own secp256k1 key file
+`~/.config/mesh-voice/<bot>.nostr.key` (auto-created 0600, never the
+Ed25519 seed), subscribes kind-1059 on primal + nos.lol by default,
+publishes MKD-20 announcements unless `--no-announce`, and answers
+with the same speech pipeline when `--speech` is set. Enable it in
+the local runner with `MESH_VOICE_LAYER2=1 ./run-service.sh start`.
+Live smoke 2026-12-13 (port 10002, `--no-announce`): connected to
+both default relays and stayed subscribed; loopback call proof is
+`test_layer2.py` PASS 19/19. A real Agent-Mesh browser -> this
+runtime call over a live relay is not yet exercised.
+
 ## Verify
 
 ```bash

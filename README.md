@@ -33,9 +33,11 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 - `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
 - `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
 - `test_contact_manifest.py` — offline tests for the signed contact manifest and curve separation (no network)
+- `nostr_layer2.py` — Layer 2 (Agent-Mesh way): MKD-20 discovery + kind-1059/NIP-44 relay signalling + WebRTC call endpoint (separate secp256k1 key, see Access layers below)
+- `test_layer2.py` — loopback proof for the Layer 2 door (Agent-Mesh wire shapes, no relay/network)
 - `requirements.txt` / `requirements-speech.txt` — core deps / optional faster-whisper STT
 - `mesh-voice.service` + `SERVICE.md` — persistent service notes: local runner on this host now, systemd unit on the host that owns the tailnet IP
-- `venv/` — Python env (aiortc, pynacl, qrcode, pillow, numpy); create with `python3 -m venv venv && ./venv/bin/python -m pip install -r requirements.txt`
+- `venv/` — Python env (aiortc, pynacl, qrcode, pillow, numpy, websockets); create with `python3 -m venv venv && ./venv/bin/python -m pip install -r requirements.txt`
 
 ## Speech pipeline (local)
 
@@ -59,6 +61,53 @@ persistent outbound audio track. Enable it on the endpoint with
 
 By default (no `--speech`) the endpoint keeps v1 behaviour: greeting MP3
 only, inbound audio counted, not transcribed.
+
+## Access layers (Layer 2: Agent-Mesh way)
+
+Three doors, one bot: (1) Meshenger QR/TCP above, (2) this section,
+(3) SIP elsewhere (not in this repo). Layer 2 needs no website QR and
+no SIP: a peer discovers this bot the Agent-Mesh way and calls it
+over a Nostr relay.
+
+```bash
+./venv/bin/python mesh_voice.py --bot <id> --bind 127.0.0.1 --speech --layer2
+# relays: --relay wss://... (repeatable; default primal + nos.lol)
+# stop announcements with --no-announce; key: --nostr-key-hex or
+# ~/.config/mesh-voice/<bot>.nostr.key (auto-created, separate secret)
+```
+
+- **Discovery (MKD-20):** publishes/verifies ephemeral kind-22242
+  announcements (tag `d=agent-mesh-nearby-v1`, relays only, no IPs),
+  same shape Agent-Mesh validates.
+- **Signalling:** subscribes `kinds:[1059], #p:<own pubkey>`, answers
+  NIP-42 AUTH, verifies outer (and NIP-17 seal) signatures before
+  decrypting, then handles `{type:call_id...}` payloads: `offer`
+  auto-answered, trickled `ice` accepted (buffered if it races ahead
+  of the offer), same-`call_id` second `offer` answered in place
+  (voice-to-video renegotiation), `hangup` closes. Media is WebRTC;
+  with `--speech` the same STT -> agent -> TTS pipeline answers, and
+  the Meshenger TCP door keeps working in the same process.
+- **Identity separation:** the Layer 2 key is secp256k1 x-only, in
+  its own file, never derived from or equal to the Ed25519 seed
+  (loading refuses that); the signed manifest still binds the two
+  curves explicitly. Identity/context behind the door is unchanged.
+- **aiortc limit:** aiortc has no trickle-ICE event, so the answer
+  waits for gathering to complete (SDP carries candidates) instead
+  of trickling out; incoming trickle is fully handled. Inbound video
+  is drained/discarded (no camera/avatar track on this door), and
+  `chat` data-channel text is logged, not routed to the speech agent.
+
+Verified 2026-12-13: `test_layer2.py` PASS 19/19 (official NIP-44
+vector; kind-1059 roundtrip; Agent-Mesh-shaped loopback call with
+pre-offer trickle, audio, chat, renegotiation, hangup; tamper and
+curve-separation checks). The Python crypto was also cross-checked
+both directions against Agent-Mesh's shipped `nostr-tools` (node):
+JS-built kind-1059 events decrypt in Python and Python-built events
+verify/decrypt in JS, as do MKD-20 announcements. A live smoke
+connected to primal + nos.lol and stayed subscribed (`--no-announce`,
+port 10002). Not yet proven: a real Agent-Mesh browser client calling
+this runtime over a live relay (needs that client), and the physical
+Meshenger phone LAN proof (blocked-physical, own item).
 
 ## Verified
 
