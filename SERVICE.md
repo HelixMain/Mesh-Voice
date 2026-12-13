@@ -40,7 +40,32 @@ curl -fLO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/less
 # QR:  qr/mesh-voice.png (scan with Meshenger to add the contact)
 ```
 
-## Service unit (this host, tailnet bind only)
+## Two ways to run it
+
+**Bind is configurable.** `--bind` now defaults to `$MESH_VOICE_BIND`
+or `127.0.0.1` (safe loopback default). Pass `--bind 100.68.40.50`
+only on the host whose network namespace actually owns that tailnet
+address.
+
+**Path A (this host, now): local runner, no systemd.**
+`run-service.sh` starts `mesh_voice.py --bot mesh-voice --speech`
+detached via `setsid nohup`, with a pidfile and log:
+
+```bash
+./run-service.sh start    # env: MESH_VOICE_BIND (default 127.0.0.1),
+                          # MESH_VOICE_PORT (10001), MESH_VOICE_BOT,
+                          # MESH_VOICE_LOG, MESH_VOICE_PIDFILE
+./run-service.sh status   # pid + listening line from the log
+./run-service.sh stop     # SIGTERM via pidfile, then SIGKILL
+# log:    <repo>/mesh-voice.log
+# pidfile:<repo>/mesh-voice.pid
+```
+
+**Path B (proper host): systemd unit.** On the host that owns the
+tailnet IP, use `mesh-voice.service` as below:
+`systemctl --user enable --now mesh-voice.service`.
+
+## Service unit (proper host, tailnet bind only)
 
 `mesh-voice.service` in this repo is a systemd *user* unit already
 pointing at this checkout and this host: `--bot mesh-voice --bind
@@ -76,13 +101,27 @@ loginctl enable-linger "$USER"   # optional: keep it after logout
    it should run in the host network namespace where Tailscale assigns
    the address. Tailscale also reports a network health warning.
 
+### Runner proof 2026-12-12 (Path A, this host)
+
+`./run-service.sh start` -> `started pid 3287784 listening on
+127.0.0.1:10001`; `ps` showed that pid as its own session leader
+(detached, parent init) running
+`mesh_voice.py --bot mesh-voice --bind 127.0.0.1 --port 10001
+--greeting greeting.mp3 --speech`, and `ss` showed
+`LISTEN 127.0.0.1:10001` owned by it. Against that running process:
+`test_phone.py` PASS (exit 0, full signaling + WebRTC), and
+`./run-service.sh status` still reported it running afterwards.
+`test_pipeline.py` PASS 12/12 and `test_real_smoke.py` PASS in the
+same session. Stopped cleanly afterwards with `./run-service.sh stop`
+(not left running as a fake tailnet service); restart any time with
+`./run-service.sh start`.
+
 ### What was exercised instead (same command, loopback bind)
 
 The identical endpoint command with `--bind 127.0.0.1` (bot `mesh-voice`,
 key file, `--speech` with default real backends) starts with
 `stt=FasterWhisperSTT agent=CommandAgent(local_agent.py) tts=PiperTTS`
-and passes `test_phone.py` (PASS, exit 0). It was stopped after the
-smoke; it is not left running as a fake "tailnet service".
+and passes `test_phone.py` (PASS, exit 0).
 
 ## Verify
 

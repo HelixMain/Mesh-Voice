@@ -26,12 +26,13 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 
 - `gen_bot_qr.py` — per-bot keypair + QR (`qr/<bot>.png`)
 - `mesh_crypto.py` — Meshenger signaling crypto + framing (mirrors `Crypto.kt`, `PacketReader`/`PacketWriter`)
-- `mesh_voice.py` — the endpoint: `--bot mesh-voice --bind <tailnet-ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]`
+- `mesh_voice.py` — the endpoint: `--bot mesh-voice --bind <ip> [--port 10001] [--greeting greeting.mp3] [--speech ...]` (`--bind` defaults to `$MESH_VOICE_BIND` or `127.0.0.1`; use the tailnet IP only on the host that owns it, see SERVICE.md)
+- `run-service.sh` — local detached runner (setsid/nohup + pidfile + log), no systemd needed: `./run-service.sh start|status|stop`
 - `test_phone.py` — simulated Meshenger caller (aiortc + same crypto) for testing
 - `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
 - `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
 - `requirements.txt` / `requirements-speech.txt` — core deps / optional faster-whisper STT
-- `mesh-voice.service` + `SERVICE.md` — persistent systemd service setup notes
+- `mesh-voice.service` + `SERVICE.md` — persistent service notes: local runner on this host now, systemd unit on the host that owns the tailnet IP
 - `venv/` — Python env (aiortc, pynacl, qrcode, pillow, numpy); create with `python3 -m venv venv && ./venv/bin/python -m pip install -r requirements.txt`
 
 ## Speech pipeline (local)
@@ -89,11 +90,14 @@ only, inbound audio counted, not transcribed.
   `local_agent.py`; wire a real brain with `--agent-cmd`. There is no
   espeak on this host and `/opt/hatch/bin/tts` is absent; both remain
   optional fallbacks.
-- **Service bind blocked in the agent environment**: the systemd user
-  manager is unreachable here and 100.68.40.50 is not assignable from
-  this namespace (`Errno 99`), although `tailscale ip` reports it. See
-  SERVICE.md for exact errors; the unit targets this host's tailnet
-  address only and was exercised on loopback instead.
+- **Service: systemd/tailnet still blocked here, local runner works**: the systemd user
+  manager is unreachable in this namespace and 100.68.40.50 is not
+  assignable from it (`Errno 99`), although `tailscale ip` reports
+  it. Two paths (see SERVICE.md): (A) this host now, `./run-service.sh`
+  on loopback, proven 2026-12-12 (started pid 3287784,
+  `test_phone.py` PASS against the running process, then stopped
+  cleanly); (B) proper host, `systemctl --user enable --now
+  mesh-voice.service` binding 100.68.40.50:10001.
 
 ## Add a bot
 

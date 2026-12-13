@@ -273,7 +273,10 @@ class VoiceEndpoint:
 def main():
     ap = argparse.ArgumentParser(description="Meshenger-compatible voice endpoint for a bot")
     ap.add_argument("--bot", required=True)
-    ap.add_argument("--bind", required=True, help="IP to listen on (bot's tailnet IP)")
+    ap.add_argument("--bind", default=os.environ.get("MESH_VOICE_BIND", "127.0.0.1"),
+                    help="IP to listen on (default: $MESH_VOICE_BIND or "
+                         "127.0.0.1; use the tailnet IP only on the host "
+                         "whose namespace owns it, see SERVICE.md)")
     ap.add_argument("--port", type=int, default=SERVER_PORT)
     ap.add_argument("--ring-seconds", type=float, default=1.5)
     ap.add_argument("--greeting", default=None,
