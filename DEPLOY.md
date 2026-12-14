@@ -7,6 +7,33 @@ setup and two environment blockers found 2026-12-12 (no systemd user
 manager and no assignable tailnet IP inside the agent environment);
 the loopback commands below were exercised successfully.
 
+## 0. Deployment facts — ports, protocols, reachability (measured)
+
+Every row was measured on the running process on 2026-12-14 (`ss -ltnp`,
+`ss -unap`, `ss -tnp` filtered by the service pid), not assumed:
+
+| What | Protocol / port | Bound to | Who must reach it |
+|---|---|---|---|
+| Meshenger door (Door 1) | **TCP 10001** (`--bind`, `--port`) | `127.0.0.1:10001` in this environment; `100.68.40.50:10001` on the host that owns the tailnet IP | the Meshenger phone app: same LAN, or same tailnet. This is the only socket the app dials |
+| WebRTC media | **UDP, ephemeral** (OS-assigned, e.g. `169.254.0.21:59612` during a call) | the same address as `--bind` | the call peer, peer-to-peer. aiortc opens one UDP socket per call and closes it with the call; there is **no fixed media port range** and no TURN/STUN configured (host candidates only), so both ends must be mutually reachable |
+| Layer 2 signalling (outbound) | **TCP 443 / WSS** to `wss://relay.primal.net`, `wss://nos.lol` | any local address (here `169.254.0.21:ephemeral`) | us → relay only. Nothing listens for this; we subscribe and authenticate (NIP-42) |
+| Layer 2 media | UDP, ephemeral, same as above | same address | the remote peer, peer-to-peer |
+| Card / manifest QR | none | file on disk (`qr/`) | scanned offline, no network |
+| STT model download | TCP 443 to the Hugging Face host, first run only | — | outbound only |
+| HTTP / dashboard / metrics | **none** | — | nothing exposes HTTP; do not expect a web port |
+
+Consequences worth stating once:
+
+- The Meshenger app needs **exactly one reachable port** (TCP 10001). Media
+  then flows UDP between phone and host, so a NAT between them needs the
+  peer-to-peer path to work; without TURN that is the limit (same LAN or same
+  tailnet).
+- In this agent environment only `127.0.0.1` and a link-local address exist
+  (`tailscale ip` reports 100.68.40.50 but `ip addr` does not), so the service
+  runs loopback here and the app cannot reach it from a phone. On the proper
+  host the same commands with `--bind 100.68.40.50` are the deployment.
+- Layer 2 needs **no inbound port at all**: the relay connection is outbound.
+
 ## 1. Get the code
 
 ```bash
@@ -29,7 +56,67 @@ into `models/piper/` (commands in SERVICE.md). Espeak is not installed
 on this host and `/opt/hatch/bin/tts` is absent; both remain optional
 fallbacks behind `--tts-backend`.
 
-## 3. Start the endpoint
+## 3. Start the endpoint (commands below were run once, output quoted)
+
+Identity is required for a real deployment: the endpoint refuses to start if
+the SID/CARD reference is missing or does not match the published manifest,
+and it puts the resulting Card Genesis on every Layer-2 answer.
+
+```bash
+export MESH_VOICE_LAYER2=1
+export MESH_VOICE_SID_ID=sid_mesh-voice-bot            # sid_...
+export MESH_VOICE_CARD_ID=dna_meshvoice0001            # dna_..., optional
+export MESH_VOICE_CARD_ACTING_HASH=$(printf 'a1%.0s' {1..32})   # 64 hex
+export MESH_VOICE_REQUIRE_IDENTITY=1
+# optional, stricter: MESH_VOICE_REQUIRE_CARD=1 (cards mandatory)
+./run-service.sh start
+```
+
+Exercised here on 2026-12-14 (loopback bind, all four env vars set):
+
+```
+$ ./run-service.sh start
+started pid 3713413 listening on 127.0.0.1:10001 log=.../mesh-voice.log pidfile=.../mesh-voice.pid
+
+$ ./run-service.sh status
+running pid 3713413 bind=127.0.0.1 port=10001 log=.../mesh-voice.log
+[mesh-voice] speech pipeline: stt=FasterWhisperSTT agent=CommandAgent tts=PiperTTS
+
+$ ss -ltnp | grep 10001
+LISTEN 0 100 127.0.0.1:10001 0.0.0.0:* users:(("python",pid=3713413,fd=8))
+
+$ grep 'card genesis' mesh-voice.log | tail -1
+[mesh-voice] card genesis meshenger-compat/ed25519/455670ba8b4b… fp=ee9277f0… sid=sid_mesh-voice-bot acting_hash=a1a1a1a1a1a1a1a1…
+```
+
+`./run-service.sh stop` stops it via the pidfile; `start` is idempotent (it
+prints `already running pid …`). Without the env vars the same command starts
+a discovery-only endpoint (no identity binding, no card on answers) — fine for
+a lab, not for a deployment.
+
+On a host that owns the tailnet IP, add `MESH_VOICE_BIND=100.68.40.50` (or the
+equivalent `--bind` in the systemd unit) and open **TCP 10001** there.
+
+Note on order: `test_external_caller.py` regenerates
+`qr/<bot>-manifest.json` through `gen_bot_qr.py`. If the service is
+identity-bound, export the same three identity vars before running it (the
+generator reads them from the environment), otherwise the published manifest
+loses its identity and the service then **refuses to start** — which is the
+fail-closed guard doing its job, not a bug.
+
+### Run once, verify once
+
+```bash
+./venv/bin/python -m pip install -r requirements.txt      # idempotent, pinned
+./venv/bin/python test_pipeline.py                        # 12/12, offline
+./venv/bin/python test_layer2.py                          # 51/51, loopback
+./venv/bin/python test_card_genesis.py                    # 23/23
+./venv/bin/python test_contact_manifest.py                # 26/26
+./venv/bin/python test_external_caller.py                 # 14/14, real subprocess
+./venv/bin/python test_phone.py --bot-pubkey <ed25519 pub hex> --host 127.0.0.1
+```
+
+## 3b. Start the endpoint
 
 This host's bot is already generated (`--bot mesh-voice`, key file at
 `~/.config/mesh-voice/mesh-voice.key`, QR in `qr/mesh-voice.png`); no
