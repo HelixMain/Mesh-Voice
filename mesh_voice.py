@@ -70,8 +70,22 @@ from nostr_layer2 import (
     pubkey_hex,
 )
 
+from card_genesis import (
+    CardError,
+    MESHENGER_ABILITIES,
+    build_card,
+    card_label,
+    verify_card,
+)
+from contact_manifest import ManifestError, verify_endpoint_identity
+
 CONFIG_DIR = os.path.expanduser("~/.config/mesh-voice")
+QR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr")
 SERVER_PORT = 10001
+
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class VoiceEndpoint:
@@ -326,6 +340,26 @@ def main():
                     help="secp256k1 secret for Layer 2 as hex (overrides "
                          "~/.config/mesh-voice/<bot>.nostr.key; must differ "
                          "from the Ed25519 seed)")
+    ap.add_argument("--sid-id", default=os.environ.get("MESH_VOICE_SID_ID"),
+                    help="SID id (sid_...) this endpoint stands for "
+                         "(default: $MESH_VOICE_SID_ID)")
+    ap.add_argument("--card-id", default=os.environ.get("MESH_VOICE_CARD_ID"),
+                    help="CARD id (dna_...) of the acting card "
+                         "(default: $MESH_VOICE_CARD_ID)")
+    ap.add_argument("--card-acting-hash",
+                    default=os.environ.get("MESH_VOICE_CARD_ACTING_HASH"),
+                    help="CARD acting_hash over the 7 acting keys "
+                         "(default: $MESH_VOICE_CARD_ACTING_HASH)")
+    ap.add_argument("--require-identity", action="store_true",
+                    default=env_flag("MESH_VOICE_REQUIRE_IDENTITY"),
+                    help="refuse to serve unless the SID/CARD binding is "
+                         "present and matches (fail closed)")
+    ap.add_argument("--require-card", action="store_true",
+                    default=env_flag("MESH_VOICE_REQUIRE_CARD"),
+                    help="with --layer2, refuse callers that present no valid "
+                         "Card Genesis (no media created on refusal)")
+    ap.add_argument("--card-expiry-days", type=int, default=90,
+                    help="validity of the endpoint's Card Genesis (default 90)")
     args = ap.parse_args()
 
     if args.key_hex:
@@ -344,6 +378,38 @@ def main():
             seed = f.read()
         if len(seed) != 32:
             sys.exit("bad key file (expected 32-byte seed)")
+
+    # -- identity binding (SID + CARD acting_hash), fail closed -----------
+    identity = None
+    if args.sid_id or args.card_id or args.card_acting_hash:
+        if not (args.sid_id and args.card_acting_hash):
+            sys.exit("identity: --sid-id and --card-acting-hash are required "
+                     "together (a SID without its CARD acting_hash is not a "
+                     "binding); refusing to serve")
+        from card_genesis import validate_identity
+        try:
+            identity = validate_identity(args.sid_id, args.card_acting_hash,
+                                         args.card_id or "")
+        except CardError as e:
+            sys.exit(f"identity: {e}; refusing to serve unbound")
+    if args.require_identity and identity is None:
+        sys.exit("identity: --require-identity needs MESH_VOICE_SID_ID and "
+                 "MESH_VOICE_CARD_ACTING_HASH; refusing to serve unbound")
+    if identity is not None:
+        # The published manifest (QR) must agree with what we were started
+        # with: a stale card is a refusal, not a warning.
+        manifest_path = os.path.join(QR_DIR, f"{args.bot}-manifest.json")
+        if os.path.isfile(manifest_path):
+            with open(manifest_path) as f:
+                manifest = json.load(f)
+            try:
+                verify_endpoint_identity(
+                    manifest, sid_id=identity["sid_id"],
+                    acting_hash=identity["acting_hash"],
+                    card_id=identity["card_id"] or None)
+            except ManifestError as e:
+                sys.exit(f"identity: {e}; regenerate the manifest QR "
+                         f"(gen_bot_qr.py --manifest --sid-id --acting-hash)")
 
     speech = None
     if args.speech:
@@ -429,9 +495,10 @@ def main():
                           f"{result['tts_error']}", flush=True)
                 if result["spoken"] and result["tts_wav"]:
                     ad = adapter_holder[0]
-                    if ad is not None:
-                        ad.enqueue_outbound(
-                            out_frames_from_wav(result["tts_wav"]))
+                    if ad is not None and not ad.enqueue_outbound(
+                            out_frames_from_wav(result["tts_wav"]), channel):
+                        print(f"[{ep.bot}] layer2 chat reply has no live call "
+                              f"for this channel", flush=True)
                     try: os.unlink(result["tts_wav"])
                     except OSError: pass
                 try:
@@ -457,8 +524,10 @@ def main():
                             print(f"[{ep.bot}] layer2 datachannel: {o}",
                                   flush=True)
                             ad = adapter_holder[0]
-                            if o.get("state_change") == "hangup" and ad is not None and ad.pc is not None:
-                                asyncio.ensure_future(ad.pc.close())
+                            if o.get("state_change") == "hangup" and ad is not None:
+                                # end this caller's session only; another
+                                # caller's call must keep running
+                                ad.close_channel(channel)
                                 return
                             otext = o.get("text") or o.get("message") or o.get("content")
                             if isinstance(otext, str) and otext.strip():
@@ -468,13 +537,46 @@ def main():
                     print(f"[{ep.bot}] layer2 chat: {text!r}", flush=True)
                     asyncio.ensure_future(handle_chat_text(text, channel))
 
+            # Card Genesis: our Ed25519 identity binds the secp256k1
+            # signalling key, and (when configured) the SID/CARD it stands
+            # for. It rides on every answer so a caller can authenticate us
+            # before audio; with --require-card, callers must present one.
+            our_card = None
+            if identity is not None:
+                try:
+                    our_card = build_card(
+                        seed, pubkey_hex(nostr_sk), relays=relays,
+                        abilities=MESHENGER_ABILITIES,
+                        expiry=int(time.time()) + args.card_expiry_days * 86400,
+                        sid_id=identity["sid_id"],
+                        card_id=identity["card_id"],
+                        acting_hash=identity["acting_hash"])
+                except CardError as e:
+                    sys.exit(f"card: {e}; refusing to serve")
+                print(f"[{ep.bot}] card genesis {card_label(our_card)} "
+                      f"sid={identity['sid_id']} "
+                      f"acting_hash={identity['acting_hash'][:16]}…",
+                      flush=True)
+
+            def card_check(card_obj, sender_pk):
+                return verify_card(
+                    card_obj, sender_pk=sender_pk,
+                    protocol="meshenger-compat",
+                    require_identity=(args.require_identity
+                                      or identity is not None),
+                    expected_sid_id=(identity or {}).get("sid_id"),
+                    expected_acting_hash=(identity or {}).get("acting_hash"))
+
             adapter = Layer2CallEndpoint(
                 ep.bot, nostr_sk, send_event,
                 out_track_factory=out_track_factory,
-                audio_handler=audio_handler, data_handler=data_handler)
+                audio_handler=audio_handler, data_handler=data_handler,
+                card=our_card,
+                card_verifier=card_check if args.require_card else None)
             adapter_holder[0] = adapter
             print(f"[{ep.bot}] layer2 on: nostr_pub={adapter.pubkey} "
-                  f"relays={relays} announce={not args.no_announce}", flush=True)
+                  f"relays={relays} announce={not args.no_announce} "
+                  f"require_card={args.require_card}", flush=True)
 
             async def announce_now():
                 ev = build_announcement(nostr_sk, ep.bot, relays)

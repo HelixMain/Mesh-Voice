@@ -54,7 +54,11 @@ detached via `setsid nohup`, with a pidfile and log:
 ```bash
 ./run-service.sh start    # env: MESH_VOICE_BIND (default 127.0.0.1),
                           # MESH_VOICE_PORT (10001), MESH_VOICE_BOT,
-                          # MESH_VOICE_LOG, MESH_VOICE_PIDFILE
+                          # MESH_VOICE_LOG, MESH_VOICE_PIDFILE,
+                          # MESH_VOICE_LAYER2=1, MESH_VOICE_SID_ID,
+                          # MESH_VOICE_CARD_ID, MESH_VOICE_CARD_ACTING_HASH,
+                          # MESH_VOICE_REQUIRE_IDENTITY=1,
+                          # MESH_VOICE_REQUIRE_CARD=1
 ./run-service.sh status   # pid + listening line from the log
 ./run-service.sh stop     # SIGTERM via pidfile, then SIGKILL
 # log:    <repo>/mesh-voice.log
@@ -139,12 +143,48 @@ both default relays and stayed subscribed; loopback call proof is
 `test_layer2.py` PASS 19/19. A real Agent-Mesh browser -> this
 runtime call over a live relay is not yet exercised.
 
+## Identity binding (SID + CARD) and Card Genesis
+
+The endpoint can be pinned to one character. Set `MESH_VOICE_SID_ID` and
+`MESH_VOICE_CARD_ACTING_HASH` (plus `MESH_VOICE_CARD_ID` when known) and
+add `MESH_VOICE_REQUIRE_IDENTITY=1` to refuse serving without them. On
+startup the process:
+
+1. validates the SID id (`^sid_[a-z0-9][a-z0-9-]*$`) and the acting_hash
+   (64 hex sha256, `sha256:` prefix accepted and normalised);
+2. if `qr/<bot>-manifest.json` exists, refuses to start when its SID/CARD
+   differ from the configured ones (a stale published card is a refusal);
+3. Ed25519-issues its Card Genesis (fingerprint + signature over the
+   canonical body, secp256k1 signalling key bound by its own proof, SID and
+   acting_hash signed into the binding) and logs
+   `card genesis meshenger-compat/ed25519/<id>… fp=<fp>… sid=… acting_hash=…`;
+4. puts that card on every Layer-2 `answer` (`card` + `caps` fields of the
+   shared adapter payload).
+
+`MESH_VOICE_REQUIRE_CARD=1` additionally refuses callers that present no
+valid card, before any pc or media object exists. Off by default so the
+current Agent-Mesh client (which does not yet send a card on its offer)
+still gets answered.
+
+Regenerate the published card/manifest whenever the SID, the CARD or the
+Nostr key changes, then restart:
+
+```bash
+./venv/bin/python gen_bot_qr.py --bot mesh-voice --name "Mesh Voice" \
+  --ip <ip> --manifest --relay wss://relay.primal.net \
+  --sid-id <sid_...> --card-id <dna_...> --acting-hash <64 hex>
+# writes qr/<bot>-manifest.{png,json} and qr/<bot>-card.{png,json}
+```
+
 ## Verify
 
 ```bash
 ./venv/bin/python test_pipeline.py      # offline stub gate: PASS 12/12
 ./venv/bin/python test_real_smoke.py    # Piper -> whisper tiny -> local agent -> Piper
 ./venv/bin/python test_phone.py --bot-pubkey <bot pubkey> --host 127.0.0.1
+./venv/bin/python test_layer2.py         # 51 checks: call, stale, reconnect, multi-peer
+./venv/bin/python test_card_genesis.py   # 23 checks: card accept + refusals
+./venv/bin/python test_contact_manifest.py  # 26 checks: manifest + identity binding
 # phone: Meshenger contact "Mesh Voice" online -> Call -> greeting, then speak
 ```
 

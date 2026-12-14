@@ -75,6 +75,16 @@ def main():
     ap.add_argument("--relay", action="append", default=[], help="Nostr relay URL (repeatable)")
     ap.add_argument("--expiry-days", type=int, default=90, help="manifest validity in days")
     ap.add_argument("--discovery-url", default="", help="optional https discovery URL in the manifest")
+    ap.add_argument("--sid-id", default=os.environ.get("MESH_VOICE_SID_ID"),
+                    help="SID id (sid_...) this endpoint stands for; with "
+                         "--acting-hash it binds the keys to SID + CARD "
+                         "(default: $MESH_VOICE_SID_ID)")
+    ap.add_argument("--card-id", default=os.environ.get("MESH_VOICE_CARD_ID"),
+                    help="CARD id (dna_...) of the acting card "
+                         "(default: $MESH_VOICE_CARD_ID)")
+    ap.add_argument("--acting-hash", default=os.environ.get("MESH_VOICE_CARD_ACTING_HASH"),
+                    help="CARD acting_hash, sha256 hex over the 7 acting keys "
+                         "(default: $MESH_VOICE_CARD_ACTING_HASH)")
     args = ap.parse_args()
 
     sk, pub_hex = load_or_create_keypair(args.bot)
@@ -92,10 +102,43 @@ def main():
     if args.manifest:
         from contact_manifest import build_manifest, encode_qr_payload
         seed = bytes(sk)[:32]
+        identity = None
+        if args.sid_id or args.acting_hash or args.card_id:
+            # Half a SID/CARD reference is an error, never a silent pass.
+            if not (args.sid_id and args.acting_hash):
+                sys.exit("--sid-id and --acting-hash are required together "
+                         "(a SID without its CARD acting_hash is not a binding)")
+            identity = {"sid_id": args.sid_id,
+                        "card_id": args.card_id or "",
+                        "acting_hash": args.acting_hash}
+        card = None
+        if identity is not None:
+            from card_genesis import build_card
+            nostr_pub = args.nostr_pubkey
+            if not nostr_pub:
+                npath = os.path.join(CONFIG_DIR, f"{args.bot}.nostr.key")
+                if os.path.isfile(npath):
+                    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                    from nostr_layer2 import pubkey_hex
+                    with open(npath, "rb") as f:
+                        nostr_pub = pubkey_hex(f.read().strip())
+            if not nostr_pub:
+                sys.exit("identity binding needs the Layer-2 Nostr pubkey: "
+                         "pass --nostr-pubkey or create "
+                         f"{os.path.join(CONFIG_DIR, args.bot + '.nostr.key')}")
+            card = build_card(
+                seed, nostr_pub, relays=args.relay,
+                expiry=int(time.time()) + args.expiry_days * 86400,
+                sid_id=identity["sid_id"], card_id=identity["card_id"],
+                acting_hash=identity["acting_hash"])
         manifest = build_manifest(
             seed, agent_id=args.agent_id or args.bot, name=args.name,
             addresses=args.ip, expiry=int(time.time()) + args.expiry_days * 86400,
-            nostr_pubkey_hex=args.nostr_pubkey, relays=args.relay,
+            identity=identity,
+            card_fingerprint=(card or {}).get("fingerprint"),
+            nostr_pubkey_hex=args.nostr_pubkey or
+            (card["bindings"][0]["public_key"] if card else None),
+            relays=args.relay,
             discovery_url=args.discovery_url)
         mjson = os.path.join(QR_DIR, f"{args.bot}-manifest.json")
         with open(mjson, "w") as f:
@@ -103,6 +146,25 @@ def main():
         mpng = os.path.join(QR_DIR, f"{args.bot}-manifest.png")
         qrcode.make(encode_qr_payload(manifest), box_size=10, border=4).save(mpng)
         print(f"signed manifest QR written to {mpng} + {mjson}", file=sys.stderr)
+        if identity:
+            print(f"identity binding: sid_id={identity['sid_id']} "
+                  f"card_id={identity['card_id'] or '-'} "
+                  f"acting_hash={identity['acting_hash']}", file=sys.stderr)
+            # The full card (~1 KB) does not fit beside the manifest in one
+            # QR (version 41 > 40), so it gets its own signed QR; the manifest
+            # carries its fingerprint, and both files sit together in qr/.
+            from card_genesis import QR_PREFIX as CARD_QR_PREFIX, canonical_json
+            import base64 as _b64
+            cjson = os.path.join(QR_DIR, f"{args.bot}-card.json")
+            with open(cjson, "w") as f:
+                json.dump(card, f, indent=2)
+            cqr = os.path.join(QR_DIR, f"{args.bot}-card.png")
+            blob = _b64.urlsafe_b64encode(
+                canonical_json(card).encode("utf-8")).decode("ascii").rstrip("=")
+            qrcode.make(CARD_QR_PREFIX + blob, box_size=10,
+                        border=4).save(cqr)
+            print(f"card genesis fp={card['fingerprint']} written to "
+                  f"{cqr} + {cjson}", file=sys.stderr)
 
 
 if __name__ == "__main__":

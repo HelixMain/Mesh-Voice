@@ -92,6 +92,22 @@ over a Nostr relay.
   its own file, never derived from or equal to the Ed25519 seed
   (loading refuses that); the signed manifest still binds the two
   curves explicitly. Identity/context behind the door is unchanged.
+- **Card Genesis (shared mesh adapter handshake):** this endpoint
+  Ed25519-issues a signed card (fingerprint = sha256 of the canonical
+  body, signature over that digest, secp256k1 signalling key bound
+  with its own proof) and puts it on every `answer` payload in the
+  adapter's `card` field, with `caps` beside it. With
+  `--require-card`, a caller that presents no valid card is refused
+  before any media object exists. Byte-exact with Agent-Mesh's
+  `src/services/mesh/card.ts`: either side recomputes the other's
+  fingerprint.
+- **Several callers at once:** each `(call_id, pubkey)` is its own
+  session with its own pc, outbound track and data channel (up to 4
+  live calls). A reply is bound to a channel, so one caller never
+  hears another's answer; an unaddressed reply is refused rather than
+  broadcast. A dropped caller may resume the same session within 60 s
+  (same `call_id`, new SDP); the dead call's queued audio is counted
+  and discarded, never replayed.
 - **aiortc limit:** aiortc has no trickle-ICE event, so the answer
   waits for gathering to complete (SDP carries candidates) instead
   of trickling out; incoming trickle is fully handled. Inbound video
@@ -109,7 +125,14 @@ over a Nostr relay.
   channel (needs `--speech`; without it chat is logged only, and
   the Meshenger door's data channel stays log/hangup-only).
 
-Verified 2026-12-13: `test_layer2.py` PASS 27/27 (official NIP-44
+Verified 2026-12-14: `test_layer2.py` PASS 51/51 (adds: reconnect inside
+the grace window resumes one session with no stale audio, replayed old
+offers ignored, two simultaneous callers as two isolated sessions with no
+audio bleed, one caller's hangup not ending the other's call) and
+`test_card_genesis.py` PASS 23/23 (card accept + missing/tampered/
+mismatched-binding refusals, each proven to create no media).
+
+Earlier, 2026-12-13: `test_layer2.py` PASS 27/27 (official NIP-44
 vector; kind-1059 roundtrip; Agent-Mesh-shaped loopback call with
 pre-offer trickle, audio, chat, renegotiation, hangup; tamper and
 curve-separation checks). The Python crypto was also cross-checked
@@ -210,3 +233,45 @@ that key for this agent_id — it does not prove possession of the Nostr secret.
 Honest gap: the real-device LAN proof (T06/T10 — a physical Meshenger phone
 calling this endpoint WAN-free on a LAN) is still unverified; it needs a
 physical phone + LAN setup. Loopback `test_phone.py` remains the local proof.
+
+## Identity binding: SID + CARD acting_hash (WAVE 1, section 7B)
+
+A mesh-voice endpoint can be pinned to the character it stands for: a **SID
+id** (`sid_...`) and the **CARD acting_hash** (sha256 over the card's seven
+acting keys). Both are signed into the endpoint's Card Genesis binding and
+into the contact manifest, so neither can be edited without breaking a
+signature.
+
+```bash
+# build the card + manifest QR for this character (one-time, per bot)
+./venv/bin/python gen_bot_qr.py --bot mesh-voice --name "Mesh Voice" \
+  --ip <tailnet-ip> --manifest --relay wss://relay.primal.net \
+  --sid-id sid_mesh-voice-bot --card-id dna_meshvoice0001 \
+  --acting-hash <64 hex sha256>
+
+# serve it: fail closed if the SID/CARD reference is missing or stale
+MESH_VOICE_SID_ID=sid_mesh-voice-bot \
+MESH_VOICE_CARD_ID=dna_meshvoice0001 \
+MESH_VOICE_CARD_ACTING_HASH=<64 hex> \
+MESH_VOICE_REQUIRE_IDENTITY=1 MESH_VOICE_LAYER2=1 ./run-service.sh start
+# optional, stricter: refuse callers that present no valid card
+MESH_VOICE_REQUIRE_CARD=1
+```
+
+Refusals (all fail closed, before any media):
+- `--sid-id` without `--card-acting-hash` (half a reference) → no start;
+- `--require-identity` with no reference → no start;
+- a published `qr/<bot>-manifest.json` whose SID/CARD differs from the
+  configured one → no start (regenerate the QR);
+- a caller card whose body was tampered (fingerprint), whose binding lacks a
+  SID/CARD when identity is required, or that claims *this* endpoint's key
+  with another character's SID/CARD → no pc, no answer, no session.
+
+The card is written to `qr/<bot>-card.png` + `qr/<bot>-card.json` (payload
+prefix `helix-card-genesis:v1:`); the manifest QR keeps only its fingerprint
+(`card_fingerprint`) because a full card beside the manifest exceeds QR
+version 40. Both files verify offline.
+
+```bash
+./venv/bin/python test_card_genesis.py   # 23 checks: byte parity + accept + 3 refusals
+```

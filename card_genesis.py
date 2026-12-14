@@ -1,0 +1,378 @@
+"""Card Genesis v1 for the Meshenger door (mesh-voice side).
+
+The shared mesh adapter (Agent-Mesh, docs/mesh-adapter.md, commit 49e541a)
+authenticates a peer at handshake, before any media object exists, with a
+signed card:
+
+    {v, curve, identity, protocol, abilities, relays, issued_at, expiry,
+     bindings[], fingerprint, signature}
+
+- fingerprint = SHA-256 over canonical JSON of the body (every field except
+  fingerprint and signature): sorted keys, compact, arrays in order.
+- signature = issuer signature over the fingerprint digest. On the
+  Meshenger door the issuer is Ed25519 (the Meshenger/Mesh-Voice device key),
+  so the signature is Ed25519.
+- The Ed25519 issuer binds the secp256k1 Nostr signalling key with its own
+  proof: Ed25519 signature over SHA-256 of the canonical binding statement
+  {agent_id, curve, public_key, protocol}. The Nostr key is supplied from
+  outside and is never derived from the Ed25519 seed.
+
+This module is a byte-exact peer of Agent-Mesh's src/services/mesh/card.ts:
+same canonicalisation, same statement, same digest, so either side can
+recompute the other's fingerprint.
+
+mesh-voice extension (signed, fail closed): the SID id and CARD acting_hash
+of the character this endpoint stands for ride inside each binding object as
+extra signed fields (sid_id, card_id, acting_hash). They are part of the
+card body, therefore covered by the fingerprint, and a card without them (or
+with a stale/mismatched reference) is refused when identity is required.
+Those fields are additive: Agent-Mesh's verifier ignores unknown binding
+fields but still hashes them, so the fingerprints agree.
+
+Refusals (all before media): missing card, tampered body, wrong sender,
+expired/future-dated, wrong door, wrong curve, cross-curve key reuse, and a
+binding that lacks or contradicts the SID/CARD reference.
+"""
+
+import base64
+import hashlib
+import json
+import re
+import time
+
+from nacl.exceptions import CryptoError
+from nacl.signing import SigningKey, VerifyKey
+
+CARD_VERSION = 1
+QR_PREFIX = "helix-card-genesis:v1:"
+PROTOCOL = "meshenger-compat"
+CURVE_ED25519 = "ed25519"
+CURVE_SECP256K1 = "secp256k1"
+_DOOR_CURVE = {"meshenger-compat": CURVE_ED25519,
+               "agent-mesh-native": CURVE_SECP256K1}
+MAX_CLOCK_SKEW_S = 300
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SID_ID_RE = re.compile(r"^sid_[a-z0-9][a-z0-9-]{0,91}$")
+
+ABILITY_KEYS = ("audio", "videoSend", "videoReceive", "chat",
+                "trickleIce", "storeAndForward")
+
+# What this endpoint can actually do on this door. videoSend is false (no
+# camera/avatar track), trickleIce is false (aiortc gathers into the SDP),
+# and chat is true since Layer-2 chat is answered spoken + textual.
+MESHENGER_ABILITIES = {
+    "audio": True,
+    "videoSend": False,
+    "videoReceive": True,
+    "chat": True,
+    "trickleIce": False,
+    "storeAndForward": False,
+}
+
+
+class CardError(ValueError):
+    """Raised when a card cannot be built or a reference is malformed."""
+
+
+def canonical_json(value) -> str:
+    """Deterministic JSON: sorted keys, compact, no undefined.
+
+    Mirrors Agent-Mesh's canonicalJson exactly (keys sorted, compact
+    separators, arrays in order)."""
+    if value is None or not isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json(v) for v in value) + "]"
+    items = [(k, v) for k, v in value.items() if v is not None]
+    items.sort(key=lambda kv: kv[0])
+    return "{" + ",".join(
+        json.dumps(k, ensure_ascii=False) + ":" + canonical_json(v)
+        for k, v in items) + "}"
+
+
+def digest_of(value) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def to_hex(raw: bytes) -> str:
+    return raw.hex()
+
+
+def from_hex(text: str) -> bytes:
+    clean = str(text).strip().lower()
+    if len(clean) % 2:
+        raise CardError("hex string has odd length")
+    try:
+        return bytes.fromhex(clean)
+    except ValueError as e:
+        raise CardError(f"not hex: {e}") from e
+
+
+def binding_statement(identity: str, curve: str, public_key: str,
+                      protocol: str) -> str:
+    """The canonical statement an issuer signs to bind another key.
+    Byte-identical to Agent-Mesh's bindingStatement()."""
+    return canonical_json({
+        "agent_id": identity.lower(),
+        "curve": curve,
+        "public_key": public_key.lower(),
+        "protocol": protocol,
+    })
+
+
+def binding_proof(sk: SigningKey, identity: str, curve: str,
+                  public_key: str, protocol: str) -> str:
+    digest = from_hex(digest_of(binding_statement(identity, curve,
+                                                  public_key, protocol)))
+    return sk.sign(digest).signature.hex()
+
+
+def normalize_acting_hash(value) -> str:
+    v = str(value or "").strip().lower()
+    if v.startswith("sha256:"):
+        v = v[len("sha256:"):]
+    if not HEX64.match(v):
+        raise CardError("acting_hash must be a 64-hex sha256 digest")
+    return v
+
+
+def validate_identity(sid_id, acting_hash, card_id="") -> dict:
+    if not isinstance(sid_id, str) or not SID_ID_RE.match(sid_id):
+        raise CardError(f"sid_id missing or malformed, got {sid_id!r}")
+    card_id = card_id or ""
+    if card_id and not re.match(r"^dna_[A-Za-z0-9._-]{1,92}$", card_id):
+        raise CardError(f"card_id malformed, got {card_id!r}")
+    return {"sid_id": sid_id, "card_id": card_id,
+            "acting_hash": normalize_acting_hash(acting_hash)}
+
+
+def build_card(seed: bytes, nostr_pubkey_hex: str, *, relays=(),
+               abilities=None, expiry: int | None = None,
+               issued_at: int | None = None, sid_id=None,
+               card_id="", acting_hash=None, protocol=PROTOCOL) -> dict:
+    """Ed25519-issue this endpoint's card and bind its secp256k1 key.
+
+    `seed` is the existing Meshenger Ed25519 seed; `nostr_pubkey_hex` comes
+    from the separately generated secp256k1 key. Curves are never derived
+    from each other.
+    """
+    if len(seed) != 32:
+        raise CardError("Meshenger seed must be 32 bytes")
+    if protocol not in _DOOR_CURVE:
+        raise CardError(f"unknown protocol {protocol!r}")
+    sk = SigningKey(seed)
+    identity = bytes(sk.verify_key).hex()
+    npub = str(nostr_pubkey_hex or "").strip().lower()
+    if not HEX64.match(npub):
+        raise CardError("nostr public key must be 64 hex chars")
+    if npub == identity:
+        raise CardError("cross-curve confusion: same bytes for Ed25519 and secp256k1")
+    abilities = dict(abilities or MESHENGER_ABILITIES)
+    if set(abilities) != set(ABILITY_KEYS) or \
+            not all(isinstance(abilities[k], bool) for k in ABILITY_KEYS):
+        raise CardError(f"abilities must be exactly {ABILITY_KEYS} as booleans")
+    now = int(time.time())
+    body = {
+        "v": CARD_VERSION,
+        "curve": CURVE_ED25519,
+        "identity": identity,
+        "protocol": protocol,
+        "abilities": abilities,
+        "relays": [str(r) for r in relays],
+        "issued_at": int(issued_at if issued_at is not None else now),
+        "expiry": int(expiry if expiry is not None else now + 90 * 86400),
+    }
+    binding = {
+        "curve": CURVE_SECP256K1,
+        "protocol": protocol,
+        "public_key": npub,
+        "proof": binding_proof(sk, identity, CURVE_SECP256K1, npub, protocol),
+    }
+    if sid_id is not None or acting_hash is not None:
+        ident = validate_identity(sid_id, acting_hash, card_id)
+        binding.update(ident)
+    body["bindings"] = [binding]
+    fingerprint = digest_of(body)
+    signature = sk.sign(from_hex(fingerprint)).signature.hex()
+    return {**body, "fingerprint": fingerprint, "signature": signature}
+
+
+def _shape_error(card) -> str | None:
+    if not isinstance(card, dict):
+        return "card missing"
+    if card.get("v") != CARD_VERSION:
+        return "unsupported card version"
+    if card.get("curve") not in (CURVE_ED25519, CURVE_SECP256K1):
+        return "unknown card curve"
+    if not isinstance(card.get("identity"), str) or \
+            not HEX64.match(card["identity"].lower()):
+        return "bad card identity"
+    proto = card.get("protocol")
+    if proto not in _DOOR_CURVE:
+        return "unknown card protocol"
+    if card["curve"] != _DOOR_CURVE[proto]:
+        return "card curve does not match its door"
+    ab = card.get("abilities")
+    if not isinstance(ab, dict) or set(ab) != set(ABILITY_KEYS) or \
+            not all(isinstance(ab[k], bool) for k in ABILITY_KEYS):
+        return "bad card abilities"
+    relays = card.get("relays")
+    if not isinstance(relays, list) or \
+            not all(isinstance(r, str) for r in relays):
+        return "bad card relays"
+    if not isinstance(card.get("issued_at"), int) or \
+            not isinstance(card.get("expiry"), int):
+        return "bad card timestamps"
+    if not isinstance(card.get("fingerprint"), str) or \
+            not HEX64.match(card["fingerprint"].lower()):
+        return "bad card fingerprint"
+    if not isinstance(card.get("signature"), str) or \
+            not re.match(r"^[0-9a-fA-F]+$", card["signature"]):
+        return "bad card signature"
+    if not isinstance(card.get("bindings"), list):
+        return "bad card bindings"
+    return None
+
+
+def verify_card(card, *, sender_pk=None, protocol=PROTOCOL,
+                expected_fingerprint=None, now=None, require_identity=False,
+                expected_sid_id=None, expected_acting_hash=None,
+                self_public_keys=()) -> dict:
+    """Fail-closed Card Genesis check. Returns a verdict dict:
+
+        {"ok": True, "peer_pk", "fingerprint", "sid_id", "acting_hash"}
+        {"ok": False, "reason": ...}
+
+    Never raises on a bad card; it refuses.
+
+    require_identity: every binding must carry a SID id + CARD acting_hash
+    (fail closed). expected_sid_id/expected_acting_hash apply to a card that
+    presents *this endpoint itself*: a card whose identity or bound signing
+    key is in self_public_keys must not claim another SID/CARD. A different
+    caller's card keeps its own SID; the endpoint does not dictate it.
+    """
+    shape = _shape_error(card)
+    if shape:
+        return {"ok": False, "reason": shape}
+    now = int(now if now is not None else time.time())
+    if protocol and card["protocol"] != protocol:
+        return {"ok": False,
+                "reason": f"card is for {card['protocol']}, not {protocol}"}
+    if card["issued_at"] > now + MAX_CLOCK_SKEW_S:
+        return {"ok": False, "reason": "card issued in the future"}
+    if card["expiry"] <= now:
+        return {"ok": False, "reason": "card expired"}
+
+    body = {k: v for k, v in card.items()
+            if k not in ("fingerprint", "signature")}
+    recomputed = digest_of(body)
+    if recomputed != card["fingerprint"].lower():
+        return {"ok": False, "reason": "card fingerprint does not match its body"}
+    if expected_fingerprint and \
+            expected_fingerprint.lower() != recomputed:
+        return {"ok": False, "reason": "card fingerprint does not match the pinned contact"}
+
+    identity = card["identity"].lower()
+    try:
+        VerifyKey(from_hex(identity)).verify(from_hex(recomputed),
+                                             from_hex(card["signature"]))
+    except (CryptoError, ValueError, CardError):
+        return {"ok": False, "reason": "card signature does not verify"}
+
+    authorised = identity if card["curve"] == CURVE_SECP256K1 else None
+    self_keys = {str(k).lower() for k in (self_public_keys or ())}
+    bindings = card["bindings"]
+    if not bindings:
+        return {"ok": False, "reason": "card carries no key binding"}
+    for b in bindings:
+        if not isinstance(b, dict):
+            return {"ok": False, "reason": "bad card binding"}
+        if b.get("curve") != CURVE_SECP256K1 or \
+                b.get("protocol") != card["protocol"]:
+            return {"ok": False, "reason": "card binding curve/protocol mismatch"}
+        pk = b.get("public_key")
+        if not isinstance(pk, str) or not HEX64.match(pk.lower()):
+            return {"ok": False, "reason": "bad binding public key"}
+        if pk.lower() == identity:
+            return {"ok": False,
+                    "reason": "cross-curve confusion: binding reuses the issuer key"}
+        proof = b.get("proof")
+        if not isinstance(proof, str):
+            return {"ok": False, "reason": "binding proof missing"}
+        try:
+            digest = from_hex(digest_of(binding_statement(
+                identity, b["curve"], pk, b["protocol"])))
+            VerifyKey(from_hex(identity)).verify(digest, from_hex(proof))
+        except (CryptoError, ValueError, CardError):
+            return {"ok": False, "reason": "binding proof does not verify"}
+        if authorised is None:
+            authorised = pk.lower()
+
+        # mesh-voice extension: the SID/CARD reference is signed into the
+        # binding. When identity is required it must be present (fail closed).
+        if require_identity:
+            sid_id = b.get("sid_id")
+            if not isinstance(sid_id, str) or not SID_ID_RE.match(sid_id):
+                return {"ok": False,
+                        "reason": "binding lacks a SID id (identity not bound)"}
+            try:
+                normalize_acting_hash(b.get("acting_hash"))
+            except CardError:
+                return {"ok": False,
+                        "reason": "binding lacks a CARD acting_hash"}
+
+    if not authorised:
+        return {"ok": False, "reason": "card does not authorise a signalling key"}
+    if sender_pk and sender_pk.lower() != authorised:
+        return {"ok": False, "reason": "card does not authorise this sender"}
+
+    sid_id = bindings[0].get("sid_id") if isinstance(bindings[0], dict) else None
+    acting = bindings[0].get("acting_hash") if isinstance(bindings[0], dict) else None
+
+    # A card claiming this endpoint's own key must agree with the SID/CARD
+    # this endpoint was started with; a stale or foreign reference refuses.
+    is_self = identity in self_keys or (authorised or "") in self_keys
+    if is_self and (expected_sid_id or expected_acting_hash):
+        if not isinstance(sid_id, str) or not SID_ID_RE.match(sid_id):
+            return {"ok": False, "reason": "self card lacks a SID id"}
+        try:
+            acting_n = normalize_acting_hash(acting)
+        except CardError:
+            return {"ok": False, "reason": "self card lacks a CARD acting_hash"}
+        if expected_sid_id and sid_id != expected_sid_id:
+            return {"ok": False,
+                    "reason": f"self card SID {sid_id} is not this endpoint's"}
+        if expected_acting_hash and acting_n != normalize_acting_hash(
+                expected_acting_hash):
+            return {"ok": False,
+                    "reason": "self card CARD acting_hash is stale/mismatched"}
+    return {"ok": True, "peer_pk": authorised, "fingerprint": recomputed,
+            "sid_id": sid_id, "acting_hash": acting}
+
+
+def encode_qr_payload(card: dict) -> str:
+    """Offline card QR: unambiguous prefix + canonical card, base64url."""
+    raw = base64.urlsafe_b64encode(
+        canonical_json(card).encode("utf-8")).decode("ascii").rstrip("=")
+    return QR_PREFIX + raw
+
+
+def decode_qr_payload(payload, **verify_kwargs) -> dict:
+    """Decode a scanned card QR and verify it (fail closed)."""
+    if not isinstance(payload, str) or not payload.startswith(QR_PREFIX):
+        raise CardError("not a helix-card-genesis payload (wrong/missing prefix)")
+    blob = payload[len(QR_PREFIX):]
+    try:
+        card = json.loads(base64.urlsafe_b64decode(
+            blob + "=" * (-len(blob) % 4)).decode("utf-8"))
+    except Exception as e:
+        raise CardError(f"card QR does not decode: {e}") from e
+    verdict = verify_card(card, **verify_kwargs)
+    if not verdict.get("ok"):
+        raise CardError(f"card refused: {verdict.get('reason')}")
+    return card
+
+
+def card_label(card: dict) -> str:
+    return (f"{card.get('protocol')}/{card.get('curve')}/"
+            f"{str(card.get('identity'))[:12]}… fp={str(card.get('fingerprint'))[:16]}…")

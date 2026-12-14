@@ -140,6 +140,70 @@ check("non-https discovery_url rejected",
 check("capabilities beyond discovery rejected",
       lambda: raises(lambda: verify_manifest(resign({**build(), "capabilities": ["purchase"]}), now=NOW)))
 
+# ---- Identity binding: endpoint keys tied to a SID id + CARD acting_hash
+# (WAVE 1, section 7B item 1). One acceptance, three refusals.
+from contact_manifest import (probe_digest, validate_identity,
+                              verify_endpoint_identity)
+
+SID_ID = "sid_mesh-voice-bot"
+CARD_ID = "dna_meshvoice0001"
+ACTING = "1f" * 32
+IDENT = {"sid_id": SID_ID, "card_id": CARD_ID, "acting_hash": "sha256:" + ACTING}
+
+mi = build(identity=IDENT, nostr_pubkey_hex=NOSTR_PUB,
+           relays=["wss://relay.primal.net"])
+
+
+def accept_identity():
+    body = verify_manifest(mi, now=NOW, require_identity=True)
+    assert body["identity"] == {"sid_id": SID_ID, "card_id": CARD_ID,
+                                "acting_hash": ACTING}, body["identity"]
+    # every binding proof signs the SID/CARD subject, so the keys cannot be
+    # re-pointed at another character without breaking the proofs
+    wants = probe_digest(SID_ID, CARD_ID, ACTING)
+    assert all(b.get("subject") == wants for b in body["key_bindings"])
+    assert verify_endpoint_identity(mi, now=NOW, sid_id=SID_ID, card_id=CARD_ID,
+                                    acting_hash="sha256:" + ACTING)["acting_hash"] == ACTING
+    # and the binding survives the offline QR round trip
+    qr = decode_qr_payload(encode_qr_payload(mi), now=NOW, require_identity=True)
+    assert qr["identity"]["sid_id"] == SID_ID
+
+
+check("identity binding accepted: SID + CARD acting_hash signed into QR/manifest",
+      accept_identity)
+
+# Refusal 1: an endpoint manifest with no SID/CARD reference fails closed.
+check("refusal 1: endpoint manifest without SID/CARD reference rejected",
+      lambda: raises(lambda: verify_manifest(m, now=NOW, require_identity=True)))
+check("refusal 1b: half an identity (sid only, no acting_hash) rejected at build",
+      lambda: raises(lambda: build(identity={"sid_id": SID_ID})))
+
+# Refusal 2: a mismatched reference (wrong SID or wrong acting_hash) is refused.
+check("refusal 2a: sid_id mismatch refused",
+      lambda: raises(lambda: verify_endpoint_identity(mi, now=NOW, sid_id="sid_someone-else")))
+check("refusal 2b: acting_hash mismatch refused (stale CARD)",
+      lambda: raises(lambda: verify_endpoint_identity(mi, now=NOW, acting_hash="2e" * 32)))
+
+
+# Refusal 3: re-pointing a signed manifest at another SID/CARD breaks it.
+def repointed():
+    bad = copy.deepcopy(mi)
+    bad["identity"]["acting_hash"] = "2e" * 32   # outer signature now stale
+    raises(lambda: verify_manifest(bad, now=NOW, require_identity=True))
+    # even a full re-sign cannot silently move the subject: the binding proofs
+    # were built for the old SID/CARD and then fail
+    bad2 = copy.deepcopy(mi)
+    bad2["identity"]["acting_hash"] = "2e" * 32
+    resign(bad2)
+    raises(lambda: verify_manifest(bad2, now=NOW, require_identity=True))
+
+
+check("refusal 3: re-pointed SID/CARD identity rejected (signature + proofs)",
+      repointed)
+check("refusal 3b: malformed sid_id / acting_hash rejected at build",
+      lambda: raises(lambda: validate_identity({"sid_id": "bot", "acting_hash": ACTING}))
+      or raises(lambda: validate_identity({"sid_id": SID_ID, "acting_hash": "zz"})))
+
 # Offline QR payload.
 payload = encode_qr_payload(mn)
 check("QR payload round-trips and verifies",

@@ -252,3 +252,134 @@ identity in it — the acceptance test from source §5/9.
   listed here so tranche 2 can scope them as adapter work — none
   is claimed today. (Layer-2 chat routing landed 2026-12-13; Door-1
   chat routing remains missing.)
+
+---
+
+# WAVE 1 (section 7B endpoint side), implemented 2026-12-14
+
+Four items from the master checklist: identity binding, degraded network and
+reconnect, multi-peer, and the shared-adapter parity check. Everything below is
+in this repo; nothing outside it was edited.
+
+## 1. Identity binding: SID id + CARD acting_hash
+
+- `card_genesis.py` (new) issues this endpoint's **Card Genesis**: Ed25519
+  identity, `abilities`, relays, signed secp256k1 binding, `fingerprint` =
+  SHA-256 of the canonical body, Ed25519 `signature` over that digest.
+- The **SID id, CARD id and acting_hash are signed into the binding object**
+  (`bindings[0].sid_id`, `.card_id`, `.acting_hash`). They are inside the card
+  body, so the fingerprint covers them; Agent-Mesh's verifier ignores unknown
+  binding fields but hashes them, so the fingerprints agree.
+- `contact_manifest.py` gains `identity` (validated, signed) and
+  `card_fingerprint` (signed reference to the card), plus
+  `verify_endpoint_identity()` for the startup cross-check.
+- `mesh_voice.py` refuses to start (fail closed) when: `--sid-id` comes
+  without `--card-acting-hash`; `--require-identity` with no reference; or the
+  published `qr/<bot>-manifest.json` binds a different SID/CARD.
+- Fail-closed refusals at the door (no pc, no answer, no session): absent
+  card, tampered body, binding without a SID/CARD when identity is required,
+  and a card claiming *this* endpoint's key with another character's SID/CARD.
+
+Evidence: `test_card_genesis.py` 23/23; `test_contact_manifest.py` 26/26
+(one accept + three refusal cases each).
+
+**Cross-verified against Agent-Mesh itself** (read-only, their `card.ts` run
+with Node's type stripping, our card file as input):
+
+```
+verifyCardGenesis(our_card, {senderPk, protocol:'meshenger-compat'})
+  -> {"ok":true, "peerPk":"0e0e…0e", "fingerprint":"c0620e35…bf77"}
+our verify_card(their buildBoundCardGenesis card) -> {"ok": true, ...}
+```
+
+Same fingerprint `c0620e353493593bba7150d3431aa41d97383fc3b8dc04fc4cd719b55d69bf77`
+for the fixed vector; the reverse direction (their card, our verifier) also
+accepts, and refuses it when a SID/CARD reference is required — their builder
+does not carry one yet (see contract diff 5).
+
+## 2. Degraded network and reconnect
+
+`Layer2CallEndpoint` now keeps a `CallSession` per `(call_id, peer)` that
+outlives a single `RTCPeerConnection`:
+
+- a caller that drops (pc closed/failed, or disconnected past the 15 s grace,
+  or never connected within 30 s) moves to a resume window of **60 s**;
+- a new offer with the same `call_id` **re-attaches a fresh pc to the same
+  session object** (`resumes += 1`), so one call keeps one agent session;
+- the dead call's queued outbound frames are counted and discarded
+  (`dropped_frames`), never replayed; the resumed call starts from an empty
+  queue;
+- any previously answered `(call_id, peer, sdp)` is ignored outright, so a
+  replayed offer on subscribe can neither wedge the endpoint nor pose as a
+  reconnect (a real reconnect renegotiates ICE, so its SDP differs);
+- `hangup` (or the endpoint closing) ends the session permanently: no resume.
+
+Evidence: `test_layer2.py` — "forced disconnect drops the queued reply",
+"reconnect inside grace resumes the same session object", "exactly one session
+… no leaked agent session", "resumed call has a fresh, empty outbound track",
+"replayed old offer ignored".
+
+## 3. Multi-peer
+
+Sessions are keyed by `(call_id, peer)` and each owns its pc, outbound track
+and data channel; up to `MAX_CONCURRENT_SESSIONS = 4` live calls. Outbound
+audio and text replies are bound to a **channel**, so `enqueue_outbound()`
+with no channel is refused while two calls are live (it can no longer
+broadcast). A crosstalk signal (another peer's `call_id`) is dropped.
+
+Evidence: `test_layer2.py` — "two simultaneous callers became two sessions",
+"each call has its own outbound track", "a channel resolves to exactly its own
+session", "unaddressed reply refused while two calls are live", "caller B
+heard none of caller A's reply", "second caller unaffected by the first
+caller's hangup". Fake-device harness (aiortc + in-memory signalling), no real
+phone.
+
+## 4. Parity check against the shared adapter interface
+
+Read: `Agent-Mesh/docs/mesh-adapter.md` at `49e541a`, plus
+`src/services/mesh/{card,types}.ts` for exact field names. No edits there.
+Contract diff, in the order they block a real cross-repo call:
+
+1. **Who sends the card.** The adapter expects the *offer* to carry
+   `card`. mesh-voice is callee-only: it answers, it never offers, so its card
+   rides on the **answer** payload in the same `card` field (plus `caps`).
+   Caller side must verify a card on `answer`, not only on `offer`. This is
+   not cosmetic: without it, a caller cannot authenticate us before audio.
+2. **Signalling wrap.** Their `meshenger-compat` door sends **3-layer NIP-17**
+   (kind 1059 → seal 13 → rumor 14) and accepts both shapes inbound.
+   mesh-voice sends and accepts **1-layer** kind 1059 only. Their side will
+   read ours; our `decrypt_signal_event` cannot unwrap their 3-layer wrap.
+   Needs either a mesh-voice 3-layer unwrap (follow-up item, ~1 test day) or a
+   declaration that this door is 1-layer in both directions.
+3. **Announcements.** Their table says "same announce + Ed25519-issued card",
+   but neither implementation's MKD-20 content carries a card, and mesh-voice
+   validates the strict `{v,pubkey,name,relays,ts}` shape. Keep the card on
+   signals + QR, or agree a v2 announcement with an optional `card` field.
+4. **Capabilities.** `MESHENGER_CAPABILITIES` in their `types.ts` has
+   `chat: false`; mesh-voice declares `chat: true` (Layer-2 chat is answered
+   spoken + textual since `c53146c`). Either their constant moves to `true`
+   or the intersection hides chat, which would silently drop a working
+   feature.
+5. **SID/CARD in the card.** Their `buildBoundCardGenesis()` cannot express
+   `sid_id` / `card_id` / `acting_hash` (its binding whitelist drops them), so
+   a card built by them fails our identity-required gate. Ask them to pass
+   those three fields through and, for a pinned character, to require them.
+6. **Reconnect window.** Their adapter uses a 45 s peer-rejoin window;
+   mesh-voice resumes within 60 s. Align the number (ours is one constant,
+   `RESUME_WINDOW_S`) so a peer does not get different behaviour per side.
+7. **Port shape.** Their `MeshPort.capabilities()` / `route()` map to: `caps`
+   on our answer (declared, never inferred) and `route` = **unsupported**
+   (no store-and-forward; `storeAndForward: false`). `peerId` for us is the
+   secp256k1 pubkey; the SID binding comes from the card binding fields, so
+   the port's "peerId binds to canonical pubkey/SID" holds only when a card
+   is present.
+
+## Remaining blockers (unchanged, honest)
+
+- **Real Meshenger phone on a LAN (T06/T10): blocked-physical.** Needs a
+  physical phone running the Meshenger app on the same LAN. Loopback
+  `test_phone.py` is the standing local proof.
+- **Live Agent-Mesh browser call against this runtime:** a smoke connected
+  during this work (service log: `layer2 call answered`, sessions=1), but a
+  recorded end-to-end verdict with the current build is Agent-Mesh's to run
+  (`MESH_AGENT_PUBKEY=… npm run smoke:layer2`).

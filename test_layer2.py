@@ -344,12 +344,325 @@ async def test_stale_and_busy():
             pass
 
 
+def _tone_frames(n=40, amp=6000, freq=440):
+    """Loud 440 Hz s16 frames, so 'the caller heard a reply' is
+    measurable while an idle endpoint track sends silence. A sine, not a
+    constant: the Opus encoder band-limits a DC offset away."""
+    import numpy as np
+    from av import AudioFrame
+    out = []
+    for i in range(n):
+        t = (np.arange(960) + i * 960) / 48000.0
+        f = AudioFrame(format="s16", layout="mono", samples=960)
+        f.sample_rate = 48000
+        f.planes[0].update((amp * np.sin(2 * np.pi * freq * t)).astype(np.int16).tobytes())
+        out.append(f)
+    return out
+
+
+async def test_reconnect_within_grace():
+    """WAVE 1, 7B item 2: a caller drops mid-call and comes back inside
+    the grace window. The same session (one agent session) resumes, the
+    dead call's queued audio is dropped and never replayed, and a
+    replayed old offer cannot wedge the endpoint again."""
+    from speech_pipeline import QueuedAudioTrack
+
+    caller_sk = os.urandom(32)
+    bot_sk = os.urandom(32)
+    bot_pub = pubkey_hex(bot_sk)
+    queue = asyncio.Queue()
+    seen = []
+    tracks_seen = []
+    handler_tracks = []
+
+    async def send_event(event):
+        await queue.put(event)
+
+    def factory(pc, session):
+        track = QueuedAudioTrack()
+        tracks_seen.append(track)
+        check(f"out track bound to session {session.call_id[:8]}",
+              session.pc is pc)
+        return track
+
+    async def audio_handler(track, out_track):
+        handler_tracks.append(out_track)
+        await consume_audio(track, out_track, [0])
+
+    endpoint = Layer2CallEndpoint("reconnect-bot", bot_sk, send_event,
+                                  out_track_factory=factory,
+                                  audio_handler=audio_handler)
+
+    async def pump():
+        while True:
+            event = await queue.get()
+            text, sender = decrypt_signal_event(event, caller_sk)
+            assert sender == bot_pub
+            sig = json.loads(text)
+            seen.append(sig)
+            if sig["type"] == "answer" and caller.pc is not None:
+                await caller.pc.setRemoteDescription(
+                    RTCSessionDescription(sdp=sig["sdp"], type="answer"))
+
+    class Caller:
+        pc = None
+
+    caller = Caller()
+    pump_task = asyncio.ensure_future(pump())
+    call_id = "reconnectcall00000001"
+
+    async def offer(pc):
+        player = MediaPlayer(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "greeting.mp3"))
+        pc.addTrack(player.audio)
+        await pc.setLocalDescription(await pc.createOffer())
+        while pc.iceGatheringState != "complete":
+            await asyncio.sleep(0.02)
+        return pc.localDescription.sdp
+
+    # 1) First offer: answered, one session.
+    pc1 = RTCPeerConnection()
+    caller.pc = pc1
+    sdp1 = await offer(pc1)
+    await endpoint.handle_event(build_signal_event(caller_sk, bot_pub, json.dumps(
+        {"type": "offer", "call_id": call_id, "sdp": sdp1})))
+    for _ in range(100):
+        if any(s["type"] == "answer" for s in seen):
+            break
+        await asyncio.sleep(0.05)
+    sess = endpoint._current()
+    check("first call answered, session bound to the caller",
+          sess is not None and sess.call_id == call_id
+          and sess.peer_pk == pubkey_hex(caller_sk))
+
+    # 2) A reply is queued but never delivered, then the caller drops.
+    for f in _tone_frames(5):
+        sess.out_track.queue.put_nowait(f)
+    queued_before = sess.out_track.queue.qsize()
+    old_track = sess.out_track
+    await endpoint._end_session(sess, "forced-disconnect", resumable=True)
+    check("forced disconnect drops the queued reply instead of holding it",
+          queued_before > 0 and old_track.queue.qsize() == 0
+          and sess.dropped_frames == queued_before)
+    check("dropped call is not live (no busy wedge)", endpoint.pc is None)
+
+    # 3) Same call_id, fresh SDP (a real reconnect renegotiates ICE): resume.
+    pc2 = RTCPeerConnection()
+    caller.pc = pc2
+    sdp2 = await offer(pc2)
+    await endpoint.handle_event(build_signal_event(caller_sk, bot_pub, json.dumps(
+        {"type": "offer", "call_id": call_id, "sdp": sdp2})))
+    for _ in range(100):
+        if len([s for s in seen if s["type"] == "answer"]) >= 2:
+            break
+        await asyncio.sleep(0.05)
+    resumed = endpoint._current()
+    check("reconnect inside grace resumes the same session object",
+          resumed is sess and resumed.resumes == 1)
+    check("exactly one session for the resumed call (no leaked agent session)",
+          len(endpoint._sessions) == 1 and len(endpoint.active_sessions()) == 1)
+    check("resumed call has a fresh, empty outbound track (no stale audio)",
+          resumed.out_track is not old_track and resumed.out_track.queue.qsize() == 0)
+    # Both transports (the dead one and the resumed one) feed the same
+    # session: one agent session, not two.
+    check("both transports of the resumed call feed the one session",
+          len(handler_tracks) == 2 and handler_tracks[-1] is resumed.out_track)
+
+    # 4) A replay of the dead call's original offer must not resume or
+    #    wedge anything: identical SDP with no live call is a replay.
+    await endpoint.handle_event(build_signal_event(caller_sk, bot_pub, json.dumps(
+        {"type": "offer", "call_id": call_id, "sdp": sdp1})))
+    await asyncio.sleep(0.4)
+    check("replayed old offer ignored (no third answer, call still live)",
+          len([s for s in seen if s["type"] == "answer"]) == 2
+          and endpoint.pc is not None and endpoint._current() is sess)
+
+    await endpoint.handle_event(build_signal_event(caller_sk, bot_pub, json.dumps(
+        {"type": "hangup", "call_id": call_id, "reason": "bye"})))
+    check("hangup ends the resumed call", endpoint.pc is None
+          and not endpoint._sessions and call_id not in
+          {s.call_id for s in endpoint._ended.values()})
+
+    pump_task.cancel()
+    for pc in (pc1, pc2):
+        try:
+            await pc.close()
+        except Exception:
+            pass
+
+
+async def test_multi_peer():
+    """WAVE 1, 7B item 3: two callers at once are two sessions, and a
+    reply queued for one caller never reaches the other."""
+    import numpy as np
+    from speech_pipeline import QueuedAudioTrack
+
+    sk_a, sk_b = os.urandom(32), os.urandom(32)
+    bot_sk = os.urandom(32)
+    bot_pub = pubkey_hex(bot_sk)
+    queue = asyncio.Queue()
+    seen = {sk_a: [], sk_b: []}
+    loud = {sk_a: 0, sk_b: 0}
+    pcs = {sk_a: RTCPeerConnection(), sk_b: RTCPeerConnection()}
+    channels = {}
+    tracks = {}
+
+    async def send_event(event):
+        await queue.put(event)
+
+    def factory(pc, session):
+        track = QueuedAudioTrack()
+        tracks[session.peer_pk] = track
+        return track
+
+    def data_handler(channel):
+        channels.setdefault("channels", []).append(channel)
+
+    async def audio_handler(track, out_track):
+        await consume_audio(track, out_track, [0])
+
+    endpoint = Layer2CallEndpoint("multi-bot", bot_sk, send_event,
+                                  out_track_factory=factory,
+                                  audio_handler=audio_handler,
+                                  data_handler=data_handler)
+
+    async def pump():
+        while True:
+            event = await queue.get()
+            for sk in (sk_a, sk_b):
+                try:
+                    text, sender = decrypt_signal_event(event, sk)
+                except Exception:
+                    continue
+                assert sender == bot_pub
+                sig = json.loads(text)
+                seen[sk].append(sig)
+                if sig["type"] == "answer":
+                    await pcs[sk].setRemoteDescription(
+                        RTCSessionDescription(sdp=sig["sdp"], type="answer"))
+                break
+
+    pump_task = asyncio.ensure_future(pump())
+
+    for sk in (sk_a, sk_b):
+        pc = pcs[sk]
+        player = MediaPlayer(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "greeting.mp3"))
+        pc.addTrack(player.audio)
+        pc.createDataChannel("chat")
+
+        @pc.on("track")
+        def on_track(track, sk=sk):
+            async def read():
+                try:
+                    while True:
+                        frame = await track.recv()
+                        try:
+                            arr = frame.to_ndarray().reshape(-1)
+                            if arr.size and int(np.abs(arr).max()) > 100:
+                                loud[sk] += 1
+                        except Exception:
+                            pass
+                except Exception:
+                    pass  # MediaStreamError on teardown
+            asyncio.ensure_future(read())
+
+        await pc.setLocalDescription(await pc.createOffer())
+
+    sdp = {sk: pcs[sk].localDescription.sdp for sk in (sk_a, sk_b)}
+    for sk in (sk_a, sk_b):
+        while pcs[sk].iceGatheringState != "complete":
+            await asyncio.sleep(0.02)
+        sdp[sk] = pcs[sk].localDescription.sdp
+
+    tasks = [asyncio.ensure_future(endpoint.handle_event(build_signal_event(
+        sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": f"multicall{sk.hex()[:10]}",
+             "sdp": sdp[sk]})))) for sk in (sk_a, sk_b)]
+    await asyncio.gather(*tasks)
+
+    for _ in range(100):
+        if all(any(s["type"] == "answer" for s in seen[sk])
+               for sk in (sk_a, sk_b)):
+            break
+        await asyncio.sleep(0.05)
+    check("two simultaneous callers became two sessions",
+          len(endpoint.active_sessions()) == 2)
+    check("both callers got their own answer",
+          all(any(s["type"] == "answer" for s in seen[sk])
+              for sk in (sk_a, sk_b)))
+
+    sess_a = next(s for s in endpoint._sessions.values()
+                  if s.peer_pk == pubkey_hex(sk_a))
+    sess_b = next(s for s in endpoint._sessions.values()
+                  if s.peer_pk == pubkey_hex(sk_b))
+    check("each call has its own outbound track",
+          sess_a.out_track is not sess_b.out_track)
+    for _ in range(200):
+        if sess_a.data_channel is not None and sess_b.data_channel is not None:
+            break
+        await asyncio.sleep(0.05)
+    check("each call opened its own data channel",
+          sess_a.data_channel is not None
+          and sess_b.data_channel is not sess_a.data_channel)
+    check("a channel resolves to exactly its own session",
+          endpoint.session_for_channel(sess_a.data_channel) is sess_a
+          and endpoint.session_for_channel(sess_b.data_channel) is sess_b)
+
+    for _ in range(300):
+        if all(pcs[sk].connectionState == "connected" for sk in (sk_a, sk_b)):
+            break
+        await asyncio.sleep(0.05)
+    check("both WebRTC connections are up", all(
+        pcs[sk].connectionState == "connected" for sk in (sk_a, sk_b)))
+
+    # A reply for caller A only: B's track must stay empty, and with two
+    # live calls the endpoint refuses an unaddressed reply (no broadcast
+    # to everybody, which is how audio bleeds between callers).
+    check("chat/reply bound to a channel reaches only that caller",
+          endpoint.enqueue_outbound(_tone_frames(30), sess_a.data_channel))
+    check("unaddressed reply refused while two calls are live (no bleed)",
+          endpoint.enqueue_outbound(_tone_frames(5)) is False)
+    check("other caller's outbound queue stayed empty",
+          sess_b.out_track.queue.qsize() == 0)
+
+    for _ in range(200):
+        if loud[sk_a] >= 3:
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(1.0)
+    check("caller A heard the reply on its own call", loud[sk_a] >= 3)
+    check("caller B heard none of caller A's reply (no audio bleed)",
+          loud[sk_b] == 0)
+
+    # One caller hangs up: only its session ends, the other call continues.
+    check("hangup on one channel closes only that session",
+          endpoint.close_channel(sess_a.data_channel))
+    for _ in range(40):
+        if len(endpoint.active_sessions()) == 1:
+            break
+        await asyncio.sleep(0.05)
+    check("second caller unaffected by the first caller's hangup",
+          len(endpoint.active_sessions()) == 1
+          and endpoint._current() is sess_b)
+
+    await endpoint._close_pc()
+    pump_task.cancel()
+    for pc in pcs.values():
+        try:
+            await pc.close()
+        except Exception:
+            pass
+
+
 async def main():
     test_crypto()
     test_curve_separation()
     try:
         await asyncio.wait_for(test_call(), timeout=90)
         await asyncio.wait_for(test_stale_and_busy(), timeout=90)
+        await asyncio.wait_for(test_reconnect_within_grace(), timeout=90)
+        await asyncio.wait_for(test_multi_peer(), timeout=120)
     except Exception as e:
         check(f"loopback call completed ({e!r})", False)
     failed = [n for n, ok in CHECKS if not ok]

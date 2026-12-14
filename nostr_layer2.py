@@ -22,6 +22,8 @@ import json
 import os
 import time
 
+from card_genesis import MESHENGER_ABILITIES
+
 _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 _N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
 _G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
@@ -396,20 +398,74 @@ def browser_candidate_to_aiortc(cand):
     return obj
 
 
+
+MAX_CONCURRENT_SESSIONS = 4   # distinct callers answered at once
+RESUME_WINDOW_S = 60          # a dropped call may resume on a new offer
+
+
+class CallSession:
+    """One caller's Layer-2 call: peer binding, its pc and outbound track.
+
+    A session deliberately outlives a single RTCPeerConnection. When the
+    caller's transport dies (browser reload, network blip) inside the
+    grace window, the caller's next offer reattaches a fresh pc to this
+    same session object, so one call keeps one agent session and no
+    second one is leaked. Queued audio of the dead pc is counted and
+    discarded, never replayed to the resumed call.
+    """
+
+    def __init__(self, call_id, peer_pk):
+        self.call_id = call_id
+        self.peer_pk = peer_pk
+        self.pc = None
+        self.out_track = None
+        self.data_channel = None
+        self.offer_fp = None
+        self.remote_set = False
+        self.call_started = None
+        self.connected_at = None
+        self.disconnected_at = None
+        self.ended_at = None
+        self.ended_reason = None
+        self.resumes = 0
+        self.dropped_frames = 0
+
+    @property
+    def key(self):
+        return (self.call_id, self.peer_pk)
+
+    def __repr__(self):
+        state = self.pc.connectionState if self.pc is not None else None
+        return (f"<session {self.call_id[:8]}/{self.peer_pk[:8]} "
+                f"pc={state} resumes={self.resumes}>")
+
+
 class Layer2CallEndpoint:
     """Answers Agent-Mesh-shaped calls. Transport-agnostic: incoming
     kind-1059 events are fed to handle_event(); outgoing events go to
     the async send_event callback (the relay client in mesh_voice.py,
     or a loopback queue in tests).
 
+    Several callers are handled at once, each as its own CallSession
+    with its own pc, outbound track and data channel, so audio never
+    crosses between calls and a busy line never blocks a new one.
+
     Hooks (all optional):
-      out_track_factory(pc) -> track|None, called before negotiation
+      out_track_factory(pc, session) -> track|None, before negotiation
       audio_handler(track, out_track) -> coroutine, per audio track
       data_handler(channel), per incoming data channel
+      card_verifier(card, sender_pk) -> dict(ok=..., reason=...), the
+        inbound Card Genesis gate: a refused card creates no media at all.
+
+    `card` is this endpoint's own signed Card Genesis (card_genesis.py); it
+    rides on every answer payload in the shared adapter's `card` field, so a
+    caller can authenticate mesh-voice before audio starts. `caps` is the
+    declared capability set for this door (same `caps` field).
     """
 
     def __init__(self, bot, nostr_sk, send_event, out_track_factory=None,
-                 audio_handler=None, data_handler=None):
+                 audio_handler=None, data_handler=None, card=None,
+                 card_verifier=None, caps=None):
         self.bot = bot
         self.sk = nostr_sk
         self.pubkey = pubkey_hex(nostr_sk)
@@ -417,26 +473,72 @@ class Layer2CallEndpoint:
         self._out_track_factory = out_track_factory
         self._audio_handler = audio_handler
         self._data_handler = data_handler
-        self.pc = None
-        self.call_id = None
-        self.peer_pk = None
-        self._out_track = None
-        self.data_channel = None    # live chat channel, if peer opened one
+        self.card = card
+        self._card_verifier = card_verifier
+        self.caps = dict(caps or MESHENGER_ABILITIES)
+        self._sessions = {}         # (call_id, peer) -> live CallSession
+        self._ended = {}            # key -> resumable CallSession
+        self._primary = None        # key of the most recent session
         self._pending_ice = []      # {call_id, peer, candidate}, pre-offer
-        self._remote_set = False
         self._players = []
         self._seen_events = {}      # event id -> created_at (dedup)
         self._answered_offers = {}  # (call_id, peer, sdp hash) -> ts
-        self._offer_fp = None       # sdp fingerprint of the live call
-        self._call_started = None   # monotonic: offer accepted
-        self._connected_at = None   # monotonic: pc reached connected
-        self._disconnected_at = None
         self._reaper_task = None
         self.connect_timeout_s = CONNECT_TIMEOUT_S
         self.disconnected_grace_s = DISCONNECTED_GRACE_S
+        self.resume_window_s = RESUME_WINDOW_S
 
-    async def _send_signal(self, peer_pk, payload):
-        event = build_signal_event(self.sk, peer_pk, json.dumps(payload))
+    # -- single-call compatibility views (first/most recent session) ------
+    def _current(self):
+        if self._primary is not None and self._primary in self._sessions:
+            return self._sessions[self._primary]
+        live = self.active_sessions()
+        return (live[-1] if live else None)
+
+    @property
+    def pc(self):
+        s = self._current()
+        return s.pc if s is not None else None
+
+    @property
+    def call_id(self):
+        s = self._current()
+        return s.call_id if s is not None else None
+
+    @property
+    def peer_pk(self):
+        s = self._current()
+        return s.peer_pk if s is not None else None
+
+    @property
+    def data_channel(self):
+        s = self._current()
+        return s.data_channel if s is not None else None
+
+    def active_sessions(self):
+        """Sessions with a live pc, oldest first."""
+        return [s for s in self._sessions.values() if s.pc is not None]
+
+    def session_for_channel(self, channel):
+        for s in self._sessions.values():
+            if s.data_channel is channel:
+                return s
+        return None
+
+    def _session_for(self, channel=None):
+        if channel is not None:
+            return self.session_for_channel(channel)
+        live = self.active_sessions()
+        return live[0] if len(live) == 1 else None
+
+    # -- signalling -------------------------------------------------------
+    async def _send_signal(self, peer_pk, payload, with_card=False):
+        body = dict(payload)
+        if with_card:
+            if self.card is not None:
+                body["card"] = self.card
+            body["caps"] = self.caps
+        event = build_signal_event(self.sk, peer_pk, json.dumps(body))
         await self._send_event(event)
 
     async def handle_event(self, event):
@@ -472,24 +574,6 @@ class Layer2CallEndpoint:
             return
         await self.handle_signal(signal, sender_pk)
 
-    def _clear(self, pc=None):
-        if pc is not None and pc is not self.pc:
-            return
-        self.pc, self.call_id, self.peer_pk = None, None, None
-        self._out_track, self._pending_ice, self._remote_set = None, [], False
-        self.data_channel = None
-        self._offer_fp = None
-        self._call_started = self._connected_at = self._disconnected_at = None
-
-    async def _close_pc(self):
-        pc = self.pc
-        self._clear()
-        if pc is not None:
-            try:
-                await pc.close()
-            except Exception:
-                pass
-
     async def handle_signal(self, signal, sender_pk):
         kind = signal["type"]
         print(f"[{self.bot}] layer2 signal {kind} call={signal['call_id']} "
@@ -499,66 +583,30 @@ class Layer2CallEndpoint:
         elif kind == "ice":
             await self._on_ice(signal, sender_pk)
         elif kind == "hangup":
-            if self.pc is not None and signal["call_id"] == self.call_id \
-                    and sender_pk == self.peer_pk:
-                await self._close_pc()
+            key = (signal["call_id"], sender_pk)
+            self._ended.pop(key, None)
+            sess = self._sessions.get(key)
+            if sess is not None:
+                await self._end_session(sess, "hangup", resumable=False)
         # "answer" addressed to us: we are always the callee here; log only.
 
-    async def _add_ice(self, cand):
-        if cand is None:
-            return
-        try:
-            obj = browser_candidate_to_aiortc(cand)
-            if obj is not None and self.pc is not None:
-                await self.pc.addIceCandidate(obj)
-        except Exception as e:
-            print(f"[{self.bot}] layer2 addIceCandidate failed: {e}", flush=True)
-
-    async def _on_ice(self, signal, sender_pk):
-        cand = signal.get("candidate")
-        if self.pc is not None and signal["call_id"] == self.call_id \
-                and sender_pk == self.peer_pk:
-            if self._remote_set:
-                await self._add_ice(cand)
-            else:
-                self._pending_ice.append({"call_id": signal["call_id"],
-                                          "peer": sender_pk,
-                                          "candidate": cand})
-        elif self.pc is None:
-            # Trickle raced ahead of the offer: buffer scoped to its
-            # call+peer (freshness already enforced in handle_event);
-            # applied only if that call's offer arrives, else dropped.
-            self._pending_ice.append({"call_id": signal["call_id"],
-                                      "peer": sender_pk,
-                                      "candidate": cand})
-            if len(self._pending_ice) > 100:
-                self._pending_ice.pop(0)
-        # ICE for a different live call: ignore, never buffer across calls.
-
-    async def _make_answer(self, pc):
-        answer = await pc.createAnswer()
-        await pc.setLocalDescription(answer)
-        # aiortc cannot trickle, so gather first: the SDP answer then
-        # carries our candidates (Agent-Mesh accepts a late answer).
-        while pc.iceGatheringState != "complete":
-            await asyncio.sleep(0.05)
-        return pc.localDescription.sdp
-
-    def _pc_is_stale(self):
+    # -- session lifecycle ------------------------------------------------
+    def _pc_is_stale(self, sess=None):
         """A live pc whose peer is gone: closed/failed, never connected
         within the connect window (replayed offer, browser vanished),
         or disconnected past the grace period. This is what wedged
         busy state after one dead call in the live smoke."""
-        if self.pc is None:
+        s = sess if sess is not None else self._current()
+        if s is None or s.pc is None:
             return False
-        if self.pc.connectionState in ("closed", "failed"):
+        if s.pc.connectionState in ("closed", "failed"):
             return True
         now = time.monotonic()
-        if self._connected_at is None and self._call_started is not None \
-                and now - self._call_started > self.connect_timeout_s:
+        if s.connected_at is None and s.call_started is not None \
+                and now - s.call_started > self.connect_timeout_s:
             return True
-        if self._disconnected_at is not None \
-                and now - self._disconnected_at > self.disconnected_grace_s:
+        if s.disconnected_at is not None \
+                and now - s.disconnected_at > self.disconnected_grace_s:
             return True
         return False
 
@@ -574,135 +622,314 @@ class Layer2CallEndpoint:
     async def _reap_loop(self):
         while True:
             await asyncio.sleep(1.0)
-            if self.pc is not None and self._pc_is_stale():
-                print(f"[{self.bot}] layer2 reaped stale call "
-                      f"{self.call_id} state={self.pc.connectionState}; "
-                      f"busy cleared", flush=True)
-                await self._close_pc()
+            for sess in list(self._sessions.values()):
+                if self._pc_is_stale(sess):
+                    print(f"[{self.bot}] layer2 reaped stale call "
+                          f"{sess.call_id} state={sess.pc.connectionState}; "
+                          f"session kept {self.resume_window_s}s for resume",
+                          flush=True)
+                    await self._end_session(sess, "stale", resumable=True)
+            cutoff = time.monotonic() - self.resume_window_s
+            for key, sess in list(self._ended.items()):
+                if sess.ended_at is not None and sess.ended_at < cutoff:
+                    print(f"[{self.bot}] layer2 resume window closed "
+                          f"call={sess.call_id}", flush=True)
+                    del self._ended[key]
 
-    async def _on_offer(self, signal, sender_pk):
-        from aiortc import RTCPeerConnection, RTCSessionDescription
-        sdp = signal.get("sdp") or ""
-        if not sdp:
+    async def _end_session(self, sess, reason, resumable=True):
+        """Detach the pc and drop its queued audio. The session object
+        is kept (resumable) or forgotten (hangup/endpoint close)."""
+        pc = sess.pc
+        if pc is None:
             return
-        # Duplicate-offer dedup: identical (call, peer, sdp) already
-        # answered -- via a second relay, a replay, or a caller retry
-        # with a fresh wrapper. Recorded synchronously below *before*
-        # any await, so concurrent duplicate deliveries answer once.
-        fp = hashlib.sha256(sdp.encode()).hexdigest()
-        key = (signal["call_id"], sender_pk, fp)
-        now_s = time.time()
-        self._answered_offers = {k: v for k, v in self._answered_offers.items()
-                                 if now_s - v < SEEN_TTL_S}
-        if key in self._answered_offers:
-            print(f"[{self.bot}] layer2 duplicate offer ignored "
-                  f"(already answered) call={signal['call_id']}", flush=True)
-            return
-        same_call = (self.pc is not None
-                     and signal["call_id"] == self.call_id
-                     and sender_pk == self.peer_pk)
-        # A busy pc whose peer is gone must not wedge later offers:
-        # reclaim it here even if the 1s reaper has not fired yet.
-        if self.pc is not None and not same_call and self._pc_is_stale():
-            print(f"[{self.bot}] layer2 clearing stale busy call "
-                  f"{self.call_id} for new offer", flush=True)
-            await self._close_pc()
-            # _close_pc cleared live state; the recorded fingerprint
-            # above belongs to the dead call, not this new offer.
-            same_call = False
-        # Renegotiation: same call + same peer on a live pc (video
-        # escalation in Agent-Mesh) -> answer in place. A *different*
-        # sdp fingerprint is a renegotiation, not a duplicate.
-        if self.pc is not None and signal["call_id"] == self.call_id \
-                and sender_pk == self.peer_pk:
-            self._answered_offers[key] = now_s
-            await self.pc.setRemoteDescription(
-                RTCSessionDescription(sdp=sdp, type="offer"))
-            answer_sdp = await self._make_answer(self.pc)
-            await self._send_signal(sender_pk, {"type": "answer",
-                                                "call_id": self.call_id,
-                                                "sdp": answer_sdp})
-            self._offer_fp = fp
-            print(f"[{self.bot}] layer2 renegotiation answered", flush=True)
-            return
-        if self.pc is not None:
-            print(f"[{self.bot}] layer2 busy, ignoring offer", flush=True)
-            return
+        sess.pc = None
+        sess.remote_set = False
+        sess.disconnected_at = None
+        sess.ended_at = time.monotonic()
+        sess.ended_reason = reason
+        track = sess.out_track
+        sess.out_track = None
+        if track is not None:
+            while True:
+                try:
+                    track.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                sess.dropped_frames += 1
+            if sess.dropped_frames:
+                print(f"[{self.bot}] layer2 dropped {sess.dropped_frames} "
+                      f"queued frame(s) of call {sess.call_id}: never "
+                      f"replayed after a drop", flush=True)
+        sess.data_channel = None
+        self._sessions.pop(sess.key, None)
+        if resumable:
+            self._ended[sess.key] = sess
+        if self._primary == sess.key:
+            self._primary = None
+        try:
+            await pc.close()
+        except Exception:
+            pass
 
-        self._answered_offers[key] = now_s
-        self._ensure_reaper()
+    async def _close_pc(self, pc=None):
+        """Close one pc (or every session when pc is None)."""
+        if pc is None:
+            for sess in list(self._sessions.values()):
+                self._ended.pop(sess.key, None)
+                await self._end_session(sess, "closed by endpoint",
+                                        resumable=False)
+            self._ended.clear()
+            return
+        for sess in list(self._sessions.values()):
+            if sess.pc is pc:
+                self._ended.pop(sess.key, None)
+                await self._end_session(sess, "closed by endpoint",
+                                        resumable=False)
+                return
+
+    # -- media plumbing ---------------------------------------------------
+    async def _add_ice(self, sess, cand):
+        if cand is None or sess.pc is None:
+            return
+        try:
+            obj = browser_candidate_to_aiortc(cand)
+            if obj is not None:
+                await sess.pc.addIceCandidate(obj)
+        except Exception as e:
+            print(f"[{self.bot}] layer2 addIceCandidate failed: {e}", flush=True)
+
+    async def _on_ice(self, signal, sender_pk):
+        cand = signal.get("candidate")
+        key = (signal["call_id"], sender_pk)
+        sess = self._sessions.get(key)
+        if sess is not None and sess.pc is not None:
+            if sess.remote_set:
+                await self._add_ice(sess, cand)
+            else:
+                self._pending_ice.append({"call_id": signal["call_id"],
+                                          "peer": sender_pk,
+                                          "candidate": cand})
+            return
+        # Trickle raced ahead of the offer: buffer scoped to its
+        # call+peer (freshness already enforced in handle_event);
+        # applied only if that call's offer arrives, else dropped.
+        self._pending_ice.append({"call_id": signal["call_id"],
+                                  "peer": sender_pk,
+                                  "candidate": cand})
+        if len(self._pending_ice) > 200:
+            self._pending_ice.pop(0)
+
+    async def _make_answer(self, pc):
+        answer = await pc.createAnswer()
+        await pc.setLocalDescription(answer)
+        # aiortc cannot trickle, so gather first: the SDP answer then
+        # carries our candidates (Agent-Mesh accepts a late answer).
+        while pc.iceGatheringState != "complete":
+            await asyncio.sleep(0.05)
+        return pc.localDescription.sdp
+
+    def _attach_pc(self, sess):
+        """Build the caller's pc for this session and wire its events."""
+        import inspect
+
+        from aiortc import RTCPeerConnection
         pc = RTCPeerConnection()
-        self.pc, self.call_id, self.peer_pk = pc, signal["call_id"], sender_pk
-        self._remote_set = False
-        self._out_track = None
-        self._offer_fp = fp
-        self._call_started = time.monotonic()
-        self._connected_at = self._disconnected_at = None
+        sess.pc = pc
+        sess.offer_fp = None
+        sess.remote_set = False
+        sess.data_channel = None
+        sess.call_started = time.monotonic()
+        sess.connected_at = sess.disconnected_at = None
+        sess.ended_at = sess.ended_reason = None
         if self._out_track_factory is not None:
-            track = self._out_track_factory(pc)
+            f = self._out_track_factory
+            try:
+                nargs = len(inspect.signature(f).parameters)
+            except (TypeError, ValueError):
+                nargs = 2
+            track = f(pc, sess) if nargs >= 2 else f(pc)
             if track is not None:
                 pc.addTrack(track)
-                self._out_track = track
+                sess.out_track = track
 
         @pc.on("track")
         def on_track(track):
-            print(f"[{self.bot}] layer2 incoming {track.kind} track", flush=True)
+            print(f"[{self.bot}] layer2 incoming {track.kind} track "
+                  f"call={sess.call_id}", flush=True)
             if track.kind == "audio" and self._audio_handler is not None:
-                asyncio.ensure_future(self._audio_handler(track, self._out_track))
+                asyncio.ensure_future(self._audio_handler(track, sess.out_track))
             elif track.kind == "video":
                 asyncio.ensure_future(self._drain(track))
 
         @pc.on("datachannel")
         def on_datachannel(channel):
-            print(f"[{self.bot}] layer2 datachannel {channel.label}", flush=True)
-            self.data_channel = channel
+            print(f"[{self.bot}] layer2 datachannel {channel.label} "
+                  f"call={sess.call_id}", flush=True)
+            sess.data_channel = channel
             if self._data_handler is not None:
                 self._data_handler(channel)
 
         @pc.on("connectionstatechange")
         async def on_state():
-            print(f"[{self.bot}] layer2 webrtc {pc.connectionState}", flush=True)
-            if pc.connectionState == "connected" and pc is self.pc:
-                self._connected_at = time.monotonic()
-                self._disconnected_at = None
-            elif pc.connectionState == "disconnected" and pc is self.pc:
-                self._disconnected_at = time.monotonic()
-            if pc.connectionState in ("closed", "failed"):
-                self._clear(pc)
+            print(f"[{self.bot}] layer2 webrtc {pc.connectionState} "
+                  f"call={sess.call_id}", flush=True)
+            if sess.pc is not pc:
+                return
+            if pc.connectionState == "connected":
+                sess.connected_at = time.monotonic()
+                sess.disconnected_at = None
+            elif pc.connectionState == "disconnected":
+                sess.disconnected_at = time.monotonic()
+            elif pc.connectionState in ("closed", "failed"):
+                await self._end_session(sess, pc.connectionState, resumable=True)
+        return pc
 
-        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
-        self._remote_set = True
+    async def _apply_pending_ice(self, sess):
         pending, self._pending_ice = self._pending_ice, []
-        mine = [e for e in pending
-                if isinstance(e, dict) and e.get("call_id") == self.call_id
-                and e.get("peer") == self.peer_pk]
-        if len(mine) != len(pending):
-            print(f"[{self.bot}] layer2 dropped {len(pending) - len(mine)} "
-                  f"buffered ICE for other calls", flush=True)
+        mine, others = [], []
+        for e in pending:
+            if isinstance(e, dict) and e.get("call_id") == sess.call_id \
+                    and e.get("peer") == sess.peer_pk:
+                mine.append(e)
+            else:
+                others.append(e)
+        self._pending_ice = others  # other callers' ICE stays theirs
         for e in mine:
-            await self._add_ice(e["candidate"])
-        answer_sdp = await self._make_answer(pc)
-        await self._send_signal(sender_pk, {"type": "answer",
-                                            "call_id": self.call_id,
-                                            "sdp": answer_sdp})
-        print(f"[{self.bot}] layer2 call answered (auto-answer)", flush=True)
+            await self._add_ice(sess, e["candidate"])
 
-    def enqueue_outbound(self, frames):
-        """Queue outbound audio frames (e.g. chat TTS replies) on the
-        call's outgoing track. False when there is no live track."""
-        if self._out_track is None:
+    def _check_card(self, signal, sender_pk):
+        """Card Genesis gate. Runs before a session or any media object
+        exists; a refusal here is the whole answer -- no pc, no answer,
+        no audio."""
+        if self._card_verifier is None:
+            return True
+        verdict = self._card_verifier(signal.get("card"), sender_pk)
+        if not verdict.get("ok"):
+            print(f"[{self.bot}] layer2 card refused "
+                  f"({verdict.get('reason')}) from={sender_pk[:8]}; "
+                  f"no media created", flush=True)
             return False
-        for f in frames:
-            self._out_track.queue.put_nowait(f)
+        print(f"[{self.bot}] layer2 card accepted fp="
+              f"{str(verdict.get('fingerprint'))[:16]} from={sender_pk[:8]}",
+              flush=True)
         return True
 
-    def send_chat(self, text):
-        """Send a text reply on the call's data channel, if open."""
-        ch = self.data_channel
+    async def _on_offer(self, signal, sender_pk):
+        from aiortc import RTCSessionDescription
+        sdp = signal.get("sdp") or ""
+        if not sdp:
+            return
+        if not self._check_card(signal, sender_pk):
+            return
+        call_id = signal["call_id"]
+        key = (call_id, sender_pk)
+        fp = hashlib.sha256(sdp.encode()).hexdigest()
+        ofp = (call_id, sender_pk, fp)
+        now_s = time.time()
+        self._answered_offers = {k: v for k, v in self._answered_offers.items()
+                                 if now_s - v < SEEN_TTL_S}
+        sess = self._sessions.get(key)
+        live_here = sess is not None and sess.pc is not None
+        if ofp in self._answered_offers:
+            # This exact (call, peer, sdp) was answered before: a second
+            # relay, a replay from relay history, or a replayed offer
+            # from a dead call. Never answer it again and never let it
+            # seize the endpoint; a real reconnect or renegotiation
+            # carries fresh ICE credentials, so its SDP differs.
+            print(f"[{self.bot}] layer2 duplicate/replayed offer ignored "
+                  f"(already answered, live={live_here}) call={call_id}",
+                  flush=True)
+            return
+        self._answered_offers[ofp] = now_s
+
+        # Renegotiation: same call + same peer on a live pc (video
+        # escalation in Agent-Mesh) -> answer in place.
+        if live_here:
+            sess.offer_fp = fp
+            await sess.pc.setRemoteDescription(
+                RTCSessionDescription(sdp=sdp, type="offer"))
+            sess.remote_set = True
+            answer_sdp = await self._make_answer(sess.pc)
+            await self._send_signal(sender_pk, {"type": "answer",
+                                                "call_id": call_id,
+                                                "sdp": answer_sdp},
+                                    with_card=True)
+            print(f"[{self.bot}] layer2 renegotiation answered", flush=True)
+            return
+
+        # Resume: the same caller came back inside the window. One
+        # session object, one agent session, fresh pc and empty queue.
+        resumed = False
+        if sess is None:
+            ended = self._ended.get(key)
+            if ended is not None and ended.ended_at is not None \
+                    and time.monotonic() - ended.ended_at <= self.resume_window_s:
+                sess = ended
+                self._ended.pop(key, None)
+                sess.resumes += 1
+                resumed = True
+                print(f"[{self.bot}] layer2 resume call={call_id} "
+                      f"same session (resume #{sess.resumes}), "
+                      f"{sess.dropped_frames} stale frame(s) already dropped",
+                      flush=True)
+
+        if len(self.active_sessions()) >= MAX_CONCURRENT_SESSIONS:
+            print(f"[{self.bot}] layer2 at {MAX_CONCURRENT_SESSIONS} live "
+                  f"calls, ignoring offer call={call_id}", flush=True)
+            return
+
+        if sess is None:
+            sess = CallSession(call_id, sender_pk)
+        self._sessions[key] = sess
+        self._primary = key
+        pc = self._attach_pc(sess)
+        self._ensure_reaper()
+
+        await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+        sess.remote_set = True
+        sess.offer_fp = fp
+        await self._apply_pending_ice(sess)
+        answer_sdp = await self._make_answer(pc)
+        await self._send_signal(sender_pk, {"type": "answer",
+                                            "call_id": call_id,
+                                            "sdp": answer_sdp},
+                                with_card=True)
+        print(f"[{self.bot}] layer2 call answered (auto-answer) "
+              f"call={call_id} sessions={len(self.active_sessions())}"
+              f"{' resumed' if resumed else ''}", flush=True)
+
+    # -- outbound ---------------------------------------------------------
+    def enqueue_outbound(self, frames, channel=None):
+        """Queue outbound audio (e.g. chat TTS replies) on one call's
+        outgoing track. Bound to `channel` so two callers can never hear
+        each other's reply; with a single live call, channel may be
+        omitted. False when there is no live track."""
+        sess = self._session_for(channel)
+        if sess is None or sess.out_track is None:
+            return False
+        for f in frames:
+            sess.out_track.queue.put_nowait(f)
+        return True
+
+    def send_chat(self, text, channel=None):
+        """Send a text reply on one call's data channel, if open."""
+        ch = channel if channel is not None else (
+            self._session_for(None).data_channel
+            if self._session_for(None) is not None else None)
         if ch is not None and ch.readyState == "open":
             ch.send(text)
             return True
         return False
+
+    def close_channel(self, channel):
+        """Caller hung up on `channel`: end that session only."""
+        sess = self.session_for_channel(channel)
+        if sess is None:
+            return False
+        self._ended.pop(sess.key, None)
+        asyncio.ensure_future(self._end_session(sess, "hangup",
+                                                resumable=False))
+        return True
 
     async def _drain(self, track):
         """Consume (and discard) inbound video frames; mesh-voice has
@@ -714,8 +941,12 @@ class Layer2CallEndpoint:
             pass
 
     async def hangup(self):
-        if self.pc is not None and self.peer_pk and self.call_id:
-            await self._send_signal(self.peer_pk,
-                                    {"type": "hangup", "call_id": self.call_id,
-                                     "reason": "bye"})
+        for sess in self.active_sessions():
+            try:
+                await self._send_signal(sess.peer_pk,
+                                        {"type": "hangup",
+                                         "call_id": sess.call_id,
+                                         "reason": "bye"})
+            except Exception:
+                pass
         await self._close_pc()

@@ -30,8 +30,10 @@ separate payload with an unambiguous prefix:
 """
 
 import base64
+import hashlib
 import ipaddress
 import json
+import re
 import time
 
 from nacl.exceptions import CryptoError
@@ -45,6 +47,12 @@ CURVE_ED25519 = "ed25519"          # Meshenger
 CURVE_SECP256K1 = "secp256k1"      # Nostr
 _PROTOCOL_CURVE = {"meshenger": CURVE_ED25519, "nostr": CURVE_SECP256K1}
 _FORBIDDEN_KEYS = {"secret_key", "private_key", "nsec", "seed", "seckey", "sk"}
+
+# SID id (sid/0.2, schema/sid.schema.json:25-29): the certificate id verbatim.
+SID_ID_RE = re.compile(r"^sid_[a-z0-9][a-z0-9-]{0,91}$")
+# CARD acting_hash (card-protocol schema): sha256 hex over the 7 acting keys.
+ACTING_HASH_RE = re.compile(r"^(sha256:)?[0-9a-f]{64}$")
+CARD_ID_RE = re.compile(r"^dna_[A-Za-z0-9._-]{1,92}$")
 
 
 class ManifestError(ValueError):
@@ -79,8 +87,53 @@ def _check_no_secrets(obj, path="$"):
             _check_no_secrets(v, f"{path}[{i}]")
 
 
-def binding_proof(sk: SigningKey, agent_id: str, curve: str, public_key_hex: str, protocol: str) -> str:
+def normalize_acting_hash(value) -> str:
+    """CARD acting_hash as bare lowercase 64-hex (spec text writes
+    `sha256:<hex>`, the schema pattern is bare hex; both are accepted)."""
+    if not isinstance(value, str):
+        raise ManifestError(f"acting_hash must be a str, got {type(value).__name__}")
+    v = value.strip().lower()
+    if v.startswith("sha256:"):
+        v = v[len("sha256:"):]
+    if not re.fullmatch(r"[0-9a-f]{64}", v):
+        raise ManifestError("acting_hash must be a 64-hex sha256 digest")
+    return v
+
+
+def probe_digest(sid_id: str, card_id: str, acting_hash: str) -> str:
+    """Digest that ties this endpoint's keys to its SID + CARD identity.
+    It is what the Ed25519 binding proofs sign, so a manifest cannot be
+    re-pointed at another character without breaking the proofs."""
+    stmt = {"sid_id": sid_id, "card_id": card_id,
+            "acting_hash": normalize_acting_hash(acting_hash)}
+    return hashlib.sha256(canonical(stmt)).hexdigest()
+
+
+def validate_identity(identity) -> dict:
+    """Validate the SID/CARD reference the endpoint is bound to.
+    Fail closed: a missing, malformed or half-filled reference is an
+    error, never a silent pass."""
+    if not isinstance(identity, dict):
+        raise ManifestError("identity binding missing (need sid_id + acting_hash)")
+    sid_id = identity.get("sid_id")
+    if not isinstance(sid_id, str) or not SID_ID_RE.match(sid_id):
+        raise ManifestError(
+            f"sid_id missing or malformed (need ^sid_[a-z0-9][a-z0-9-]*$, "
+            f"max 96 chars), got {sid_id!r}")
+    if "acting_hash" not in identity:
+        raise ManifestError("acting_hash missing: CARD reference required")
+    acting_hash = normalize_acting_hash(identity.get("acting_hash"))
+    card_id = identity.get("card_id") or ""
+    if card_id and not CARD_ID_RE.match(card_id):
+        raise ManifestError(f"card_id malformed (need ^dna_...), got {card_id!r}")
+    return {"sid_id": sid_id, "card_id": card_id, "acting_hash": acting_hash}
+
+
+def binding_proof(sk: SigningKey, agent_id: str, curve: str, public_key_hex: str,
+                  protocol: str, subject: str | None = None) -> str:
     stmt = {"agent_id": agent_id, "curve": curve, "public_key": public_key_hex.lower(), "protocol": protocol}
+    if subject is not None:
+        stmt["subject"] = subject
     return sk.sign(canonical(stmt)).signature.hex()
 
 
@@ -97,6 +150,11 @@ def _verify_proof(issuer_pub: bytes, agent_id: str, b: dict) -> None:
     if not isinstance(proof, str):
         raise ManifestError("binding proof missing")
     stmt = {"agent_id": agent_id, "curve": curve, "public_key": pub.hex(), "protocol": protocol}
+    subject = b.get("subject")
+    if subject is not None:
+        if not isinstance(subject, str) or not re.fullmatch(r"[0-9a-f]{64}", subject):
+            raise ManifestError("binding subject digest malformed")
+        stmt["subject"] = subject
     try:
         VerifyKey(issuer_pub).verify(canonical(stmt), bytes.fromhex(proof))
     except (CryptoError, ValueError) as e:
@@ -106,17 +164,34 @@ def _verify_proof(issuer_pub: bytes, agent_id: str, b: dict) -> None:
 def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
                    expiry: int, owner: str = "", tenant: str = "",
                    card_id: str = "", acting_hash: str = "",
+                   identity: dict | None = None, card: dict | None = None,
+                   card_fingerprint: str | None = None,
                    nostr_pubkey_hex: str | None = None, relays=(),
                    discovery_url: str = "") -> dict:
     """Build + sign a manifest. `seed` is the existing Meshenger Ed25519 seed.
 
     A Nostr pubkey, when given, is taken as-is from outside (its own keypair);
     it is never derived from `seed`.
+
+    `identity` binds this endpoint's keys to a SID id and CARD acting_hash.
+    When given it is validated (fail closed), stored under "identity", and its
+    digest is signed into every binding proof. When absent the manifest is a
+    discovery-only legacy card (the endpoint itself refuses to serve without
+    a binding when identity is required).
     """
     if len(seed) != 32:
         raise ManifestError("Meshenger seed must be 32 bytes")
     if not agent_id or not name:
         raise ManifestError("agent_id and name are required")
+    ident = validate_identity(identity) if identity is not None else None
+    if ident is not None:
+        card_id = ident["card_id"] or card_id
+        acting_hash = ident["acting_hash"]
+    elif card_id or acting_hash:
+        raise ManifestError(
+            "card_id/acting_hash given without identity: a CARD reference "
+            "needs sid_id too (incomplete identity, refusing)")
+    subject = probe_digest(ident["sid_id"], card_id, acting_hash) if ident else None
     sk = SigningKey(seed)
     issuer_pub = bytes(sk.verify_key)
     for a in addresses:
@@ -125,7 +200,9 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
     bindings = [{
         "curve": CURVE_ED25519, "protocol": "meshenger",
         "public_key": issuer_pub.hex(),
-        "proof": binding_proof(sk, agent_id, CURVE_ED25519, issuer_pub.hex(), "meshenger"),
+        "proof": binding_proof(sk, agent_id, CURVE_ED25519, issuer_pub.hex(),
+                               "meshenger", subject),
+        **({"subject": subject} if subject else {}),
     }]
     if nostr_pubkey_hex is not None:
         npub = _pub_hex_ok(nostr_pubkey_hex)
@@ -136,8 +213,34 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
         bindings.append({
             "curve": CURVE_SECP256K1, "protocol": "nostr",
             "public_key": npub.hex(),
-            "proof": binding_proof(sk, agent_id, CURVE_SECP256K1, npub.hex(), "nostr"),
+            "proof": binding_proof(sk, agent_id, CURVE_SECP256K1, npub.hex(),
+                                   "nostr", subject),
+            **({"subject": subject} if subject else {}),
         })
+
+    if card is not None:
+        from card_genesis import verify_card
+        verdict = verify_card(card, protocol="meshenger-compat",
+                              require_identity=ident is not None,
+                              expected_sid_id=(ident or {}).get("sid_id"),
+                              expected_acting_hash=(ident or {}).get("acting_hash"))
+        if not verdict.get("ok"):
+            raise ManifestError(f"embedded card refused: {verdict.get('reason')}")
+        if card.get("identity") != issuer_pub.hex():
+            raise ManifestError("embedded card is not issued by this manifest issuer")
+        if nostr_pubkey_hex is not None and \
+                verdict.get("peer_pk") != _pub_hex_ok(nostr_pubkey_hex).hex():
+            raise ManifestError("embedded card authorises a different Nostr key")
+        if ident is None:
+            raise ManifestError("embedded card requires an identity binding")
+        if card_fingerprint and \
+                card_fingerprint.lower() != card["fingerprint"].lower():
+            raise ManifestError("card_fingerprint does not match the embedded card")
+        card_fingerprint = card["fingerprint"]
+    if card_fingerprint is not None:
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", str(card_fingerprint)):
+            raise ManifestError("card_fingerprint must be a 64-hex sha256 digest")
+        card_fingerprint = str(card_fingerprint).lower()
 
     body = {
         "version": MANIFEST_VERSION,
@@ -150,6 +253,9 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
         "expiry": int(expiry),
         "issuer": {"curve": CURVE_ED25519, "public_key": issuer_pub.hex()},
         "key_bindings": bindings,
+        **({"identity": ident} if ident else {}),
+        **({"card": card} if card is not None else {}),
+        **({"card_fingerprint": card_fingerprint} if card_fingerprint else {}),
         "transports": {
             "meshenger": {"addresses": list(addresses), "port": MESHENGER_PORT},
             **({"nostr": {"relays": list(relays)}} if relays else {}),
@@ -164,11 +270,15 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
     return manifest
 
 
-def verify_manifest(manifest, now: int | None = None) -> dict:
-    """Validate signature, expiry, issuer curve, bindings and endpoints.
+def verify_manifest(manifest, now: int | None = None,
+                    require_identity: bool = False) -> dict:
+    """Validate signature, expiry, issuer curve, bindings, identity and
+    endpoints. Returns the manifest body (without signature) on success;
+    raises ManifestError otherwise. Fail closed.
 
-    Returns the manifest body (without signature) on success; raises
-    ManifestError otherwise. Fail closed.
+    require_identity=True is what an endpoint uses for its own card: the
+    SID/CARD binding must be present, well-formed, and signed into every
+    binding proof.
     """
     if now is None:
         now = int(time.time())
@@ -202,11 +312,33 @@ def verify_manifest(manifest, now: int | None = None) -> dict:
     bindings = manifest.get("key_bindings")
     if not isinstance(bindings, list) or not bindings:
         raise ManifestError("key_bindings missing")
+    identity = manifest.get("identity")
+    if require_identity and identity is None:
+        raise ManifestError(
+            "identity binding absent: endpoint must bind its keys to a SID id "
+            "and CARD acting_hash (fail closed)")
+    subject = None
+    if identity is not None:
+        ident = validate_identity(identity)
+        card_id = manifest.get("card_id") or ""
+        if card_id and ident["card_id"] and card_id != ident["card_id"]:
+            raise ManifestError("card_id mismatch between manifest and identity")
+        if manifest.get("acting_hash") and \
+                normalize_acting_hash(manifest["acting_hash"]) != ident["acting_hash"]:
+            raise ManifestError("acting_hash mismatch between manifest and identity")
+        subject = probe_digest(ident["sid_id"], ident["card_id"] or card_id,
+                               ident["acting_hash"])
     seen_keys, seen_bytes = set(), {}
     for b in bindings:
         if not isinstance(b, dict):
             raise ManifestError("binding must be an object")
         _verify_proof(issuer_pub, manifest["agent_id"], b)
+        if subject is None and "subject" in b:
+            raise ManifestError(
+                "binding carries a SID/CARD subject but the manifest has no identity")
+        if subject is not None and b.get("subject") != subject:
+            raise ManifestError(
+                "binding subject does not match this manifest's SID/CARD identity")
         pub = bytes.fromhex(b["public_key"])
         key = (b["curve"], pub.hex())
         if key in seen_keys:
@@ -229,7 +361,49 @@ def verify_manifest(manifest, now: int | None = None) -> dict:
     url = manifest.get("discovery_url", "")
     if url and not url.startswith("https://"):
         raise ManifestError("discovery_url must be https")
+    card_fingerprint = manifest.get("card_fingerprint")
+    if card_fingerprint is not None and \
+            not re.fullmatch(r"[0-9a-f]{64}", str(card_fingerprint)):
+        raise ManifestError("card_fingerprint must be a 64-hex sha256 digest")
+    embedded_card = manifest.get("card")
+    if embedded_card is not None:
+        if card_fingerprint and \
+                str(card_fingerprint).lower() != embedded_card.get("fingerprint", "").lower():
+            raise ManifestError("card_fingerprint does not match the embedded card")
+        from card_genesis import verify_card
+        verdict = verify_card(
+            embedded_card, now=now, protocol="meshenger-compat",
+            require_identity=require_identity,
+            expected_sid_id=(identity or {}).get("sid_id") if identity else None,
+            expected_acting_hash=(identity or {}).get("acting_hash") if identity else None)
+        if not verdict.get("ok"):
+            raise ManifestError(f"embedded card refused: {verdict.get('reason')}")
+        if embedded_card.get("identity") != issuer_pub.hex():
+            raise ManifestError("embedded card is not issued by this manifest issuer")
     return body
+
+
+def verify_endpoint_identity(manifest, *, sid_id: str | None = None,
+                             acting_hash: str | None = None,
+                             card_id: str | None = None,
+                             now: int | None = None) -> dict:
+    """Check a verified manifest against the SID/CARD reference the
+    endpoint was started with. Any mismatch (or a missing reference)
+    raises: the endpoint then refuses to serve. Returns the identity."""
+    body = verify_manifest(manifest, now=now, require_identity=True)
+    ident = validate_identity(body["identity"])
+    if sid_id is not None and ident["sid_id"] != sid_id:
+        raise ManifestError(
+            f"sid_id mismatch: endpoint is {sid_id!r}, manifest says {ident['sid_id']!r}")
+    if acting_hash is not None and \
+            ident["acting_hash"] != normalize_acting_hash(acting_hash):
+        raise ManifestError(
+            f"acting_hash mismatch: endpoint CARD {normalize_acting_hash(acting_hash)}, "
+            f"manifest binds {ident['acting_hash']}")
+    if card_id is not None and ident["card_id"] and ident["card_id"] != card_id:
+        raise ManifestError(
+            f"card_id mismatch: endpoint {card_id!r}, manifest {ident['card_id']!r}")
+    return ident
 
 
 def encode_qr_payload(manifest: dict) -> str:
@@ -237,7 +411,8 @@ def encode_qr_payload(manifest: dict) -> str:
     return QR_PREFIX + raw
 
 
-def decode_qr_payload(payload, now: int | None = None) -> dict:
+def decode_qr_payload(payload, now: int | None = None,
+                      require_identity: bool = False) -> dict:
     """Decode an offline signed-QR payload and verify it. Fail closed."""
     if not isinstance(payload, str) or not payload.startswith(QR_PREFIX):
         raise ManifestError("not a helix-contact-manifest payload (wrong/missing prefix)")
@@ -247,7 +422,7 @@ def decode_qr_payload(payload, now: int | None = None) -> dict:
         manifest = json.loads(raw.decode("utf-8"))
     except Exception as e:
         raise ManifestError(f"QR payload does not decode: {e}") from e
-    verify_manifest(manifest, now=now)
+    verify_manifest(manifest, now=now, require_identity=require_identity)
     return manifest
 
 

@@ -14,6 +14,11 @@
 #   MESH_VOICE_LOG    log file  (default: <repo>/mesh-voice.log)
 #   MESH_VOICE_PIDFILE pidfile  (default: <repo>/mesh-voice.pid)
 #   MESH_VOICE_LAYER2=1         also answer Agent-Mesh-style relay calls
+#   MESH_VOICE_SID_ID           SID id this endpoint stands for (sid_...)
+#   MESH_VOICE_CARD_ID          CARD id (dna_...)
+#   MESH_VOICE_CARD_ACTING_HASH CARD acting_hash (64 hex over the 7 acting keys)
+#   MESH_VOICE_REQUIRE_IDENTITY=1  refuse to serve without that SID/CARD binding
+#   MESH_VOICE_REQUIRE_CARD=1      refuse callers without a valid Card Genesis
 # For the tailnet deployment use mesh-voice.service on the host that
 # owns the tailnet IP instead (see SERVICE.md).
 set -u
@@ -65,9 +70,16 @@ case "$ACTION" in
     rm -f "$PIDFILE"
     LAYER2_ARGS=""
     if [ "${MESH_VOICE_LAYER2:-}" = "1" ]; then LAYER2_ARGS="--layer2"; fi
+    ID_ARGS=()
+    [ -n "${MESH_VOICE_SID_ID:-}" ] && ID_ARGS+=(--sid-id "$MESH_VOICE_SID_ID")
+    [ -n "${MESH_VOICE_CARD_ID:-}" ] && ID_ARGS+=(--card-id "$MESH_VOICE_CARD_ID")
+    [ -n "${MESH_VOICE_CARD_ACTING_HASH:-}" ] && \
+        ID_ARGS+=(--card-acting-hash "$MESH_VOICE_CARD_ACTING_HASH")
+    [ "${MESH_VOICE_REQUIRE_IDENTITY:-}" = "1" ] && ID_ARGS+=(--require-identity)
+    [ "${MESH_VOICE_REQUIRE_CARD:-}" = "1" ] && ID_ARGS+=(--require-card)
     setsid nohup ./venv/bin/python mesh_voice.py \
         --bot "$BOT" --bind "$BIND" --port "$PORT" \
-        --greeting greeting.mp3 --speech $LAYER2_ARGS \
+        --greeting greeting.mp3 --speech $LAYER2_ARGS "${ID_ARGS[@]}" \
         >>"$LOG" 2>&1 </dev/null &
     echo $! >"$PIDFILE"
     # Wait up to 15s for the endpoint to announce it is listening
