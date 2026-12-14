@@ -96,6 +96,14 @@ selected* backend, never the hoped-for one.
    is handled (`browser_candidate_to_aiortc`, buffered pre-offer);
    our own candidates only ever ride inside the SDP. Any future
    aiortc upgrade that adds trickle changes this declaration.
+   Follow-up 2026-12-13 (live-relay wedge): relay replay of stale
+   kind-1059 offers on subscribe seized `busy` (a never-connected
+   pc) and every real offer was ignored. Fixed in
+   `nostr_layer2.py`: 120 s wrapper-age freshness (= REQ `since`),
+   event-id + answered-offer (call, peer, sdp) dedup answered
+   once, call-scoped pre-offer ICE, and a reaper clearing
+   never-connected (30 s) / long-disconnected (15 s) calls;
+   `test_layer2.py` PASS 27/27.
    Follow-up 2026-12-13: the external-caller proof found a second
    aiortc lock-in in the same area — hand-built `AudioFrame`s with
    `pts=None` crash the Opus encoder (`packets[0].pts -

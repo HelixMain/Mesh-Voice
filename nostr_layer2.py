@@ -249,10 +249,24 @@ def verify_event(event, expected_kind=None):
         return False
 
 
-def build_signal_event(sender_sk, recipient_pk_hex, payload_str):
+# --- live-relay hardening (2026-12-13) -----------------------------------
+# Relays retain and replay kind-1059 history on subscribe; a replayed
+# offer must never seize the endpoint. Signals older than this window
+# (wrapper created_at) are stale and dropped, seen event ids and
+# answered-offer fingerprints are deduped, and a call whose peer never
+# connects (or disconnects and stays gone) is reaped so `busy` clears.
+MAX_SIGNAL_AGE_S = 120       # fresh-offer window; matches REQ since
+SIGNAL_FUTURE_SKEW_S = 60    # clock-skew allowance on created_at
+CONNECT_TIMEOUT_S = 30       # offered pc never connected -> dead call
+DISCONNECTED_GRACE_S = 15    # connected pc stays disconnected -> dead
+SEEN_TTL_S = 600             # dedup memory horizon
+
+
+def build_signal_event(sender_sk, recipient_pk_hex, payload_str, created_at=None):
     conv = conversation_key(sender_sk, recipient_pk_hex)
     return finalize_event(sender_sk, 1059, nip44_encrypt(payload_str, conv),
-                          [["p", recipient_pk_hex.lower()]])
+                          [["p", recipient_pk_hex.lower()]],
+                          created_at=created_at)
 
 
 def decrypt_signal_event(event, our_sk):
@@ -408,15 +422,46 @@ class Layer2CallEndpoint:
         self.peer_pk = None
         self._out_track = None
         self.data_channel = None    # live chat channel, if peer opened one
-        self._pending_ice = []      # candidates seen before remote desc
+        self._pending_ice = []      # {call_id, peer, candidate}, pre-offer
         self._remote_set = False
         self._players = []
+        self._seen_events = {}      # event id -> created_at (dedup)
+        self._answered_offers = {}  # (call_id, peer, sdp hash) -> ts
+        self._offer_fp = None       # sdp fingerprint of the live call
+        self._call_started = None   # monotonic: offer accepted
+        self._connected_at = None   # monotonic: pc reached connected
+        self._disconnected_at = None
+        self._reaper_task = None
+        self.connect_timeout_s = CONNECT_TIMEOUT_S
+        self.disconnected_grace_s = DISCONNECTED_GRACE_S
 
     async def _send_signal(self, peer_pk, payload):
         event = build_signal_event(self.sk, peer_pk, json.dumps(payload))
         await self._send_event(event)
 
     async def handle_event(self, event):
+        now = time.time()
+        try:
+            created_at = int(event.get("created_at") or now)
+        except (TypeError, ValueError):
+            created_at = now
+        ev_id = str(event.get("id") or "").lower()
+        self._seen_events = {k: v for k, v in self._seen_events.items()
+                             if now - v < SEEN_TTL_S}
+        if ev_id and ev_id in self._seen_events:
+            print(f"[{self.bot}] layer2 duplicate event ignored "
+                  f"id={ev_id[:8]}", flush=True)
+            return
+        if ev_id:
+            self._seen_events[ev_id] = created_at
+        if now - created_at > MAX_SIGNAL_AGE_S:
+            print(f"[{self.bot}] layer2 stale signal ignored "
+                  f"age={now - created_at:.0f}s id={ev_id[:8]}", flush=True)
+            return
+        if created_at - now > SIGNAL_FUTURE_SKEW_S:
+            print(f"[{self.bot}] layer2 future-dated signal ignored "
+                  f"id={ev_id[:8]}", flush=True)
+            return
         try:
             plaintext, sender_pk = decrypt_signal_event(event, self.sk)
             signal = json.loads(plaintext)
@@ -433,6 +478,8 @@ class Layer2CallEndpoint:
         self.pc, self.call_id, self.peer_pk = None, None, None
         self._out_track, self._pending_ice, self._remote_set = None, [], False
         self.data_channel = None
+        self._offer_fp = None
+        self._call_started = self._connected_at = self._disconnected_at = None
 
     async def _close_pc(self):
         pc = self.pc
@@ -474,10 +521,19 @@ class Layer2CallEndpoint:
             if self._remote_set:
                 await self._add_ice(cand)
             else:
-                self._pending_ice.append(cand)
-        elif self.call_id is None:
-            # Trickle raced ahead of the offer: buffer for the next call.
-            self._pending_ice.append(cand)
+                self._pending_ice.append({"call_id": signal["call_id"],
+                                          "peer": sender_pk,
+                                          "candidate": cand})
+        elif self.pc is None:
+            # Trickle raced ahead of the offer: buffer scoped to its
+            # call+peer (freshness already enforced in handle_event);
+            # applied only if that call's offer arrives, else dropped.
+            self._pending_ice.append({"call_id": signal["call_id"],
+                                      "peer": sender_pk,
+                                      "candidate": cand})
+            if len(self._pending_ice) > 100:
+                self._pending_ice.pop(0)
+        # ICE for a different live call: ignore, never buffer across calls.
 
     async def _make_answer(self, pc):
         answer = await pc.createAnswer()
@@ -488,31 +544,100 @@ class Layer2CallEndpoint:
             await asyncio.sleep(0.05)
         return pc.localDescription.sdp
 
+    def _pc_is_stale(self):
+        """A live pc whose peer is gone: closed/failed, never connected
+        within the connect window (replayed offer, browser vanished),
+        or disconnected past the grace period. This is what wedged
+        busy state after one dead call in the live smoke."""
+        if self.pc is None:
+            return False
+        if self.pc.connectionState in ("closed", "failed"):
+            return True
+        now = time.monotonic()
+        if self._connected_at is None and self._call_started is not None \
+                and now - self._call_started > self.connect_timeout_s:
+            return True
+        if self._disconnected_at is not None \
+                and now - self._disconnected_at > self.disconnected_grace_s:
+            return True
+        return False
+
+    def _ensure_reaper(self):
+        if self._reaper_task is not None and not self._reaper_task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._reaper_task = asyncio.ensure_future(self._reap_loop())
+
+    async def _reap_loop(self):
+        while True:
+            await asyncio.sleep(1.0)
+            if self.pc is not None and self._pc_is_stale():
+                print(f"[{self.bot}] layer2 reaped stale call "
+                      f"{self.call_id} state={self.pc.connectionState}; "
+                      f"busy cleared", flush=True)
+                await self._close_pc()
+
     async def _on_offer(self, signal, sender_pk):
         from aiortc import RTCPeerConnection, RTCSessionDescription
         sdp = signal.get("sdp") or ""
         if not sdp:
             return
+        # Duplicate-offer dedup: identical (call, peer, sdp) already
+        # answered -- via a second relay, a replay, or a caller retry
+        # with a fresh wrapper. Recorded synchronously below *before*
+        # any await, so concurrent duplicate deliveries answer once.
+        fp = hashlib.sha256(sdp.encode()).hexdigest()
+        key = (signal["call_id"], sender_pk, fp)
+        now_s = time.time()
+        self._answered_offers = {k: v for k, v in self._answered_offers.items()
+                                 if now_s - v < SEEN_TTL_S}
+        if key in self._answered_offers:
+            print(f"[{self.bot}] layer2 duplicate offer ignored "
+                  f"(already answered) call={signal['call_id']}", flush=True)
+            return
+        same_call = (self.pc is not None
+                     and signal["call_id"] == self.call_id
+                     and sender_pk == self.peer_pk)
+        # A busy pc whose peer is gone must not wedge later offers:
+        # reclaim it here even if the 1s reaper has not fired yet.
+        if self.pc is not None and not same_call and self._pc_is_stale():
+            print(f"[{self.bot}] layer2 clearing stale busy call "
+                  f"{self.call_id} for new offer", flush=True)
+            await self._close_pc()
+            # _close_pc cleared live state; the recorded fingerprint
+            # above belongs to the dead call, not this new offer.
+            same_call = False
         # Renegotiation: same call + same peer on a live pc (video
-        # escalation in Agent-Mesh) -> answer in place.
+        # escalation in Agent-Mesh) -> answer in place. A *different*
+        # sdp fingerprint is a renegotiation, not a duplicate.
         if self.pc is not None and signal["call_id"] == self.call_id \
                 and sender_pk == self.peer_pk:
+            self._answered_offers[key] = now_s
             await self.pc.setRemoteDescription(
                 RTCSessionDescription(sdp=sdp, type="offer"))
             answer_sdp = await self._make_answer(self.pc)
             await self._send_signal(sender_pk, {"type": "answer",
                                                 "call_id": self.call_id,
                                                 "sdp": answer_sdp})
+            self._offer_fp = fp
             print(f"[{self.bot}] layer2 renegotiation answered", flush=True)
             return
         if self.pc is not None:
             print(f"[{self.bot}] layer2 busy, ignoring offer", flush=True)
             return
 
+        self._answered_offers[key] = now_s
+        self._ensure_reaper()
         pc = RTCPeerConnection()
         self.pc, self.call_id, self.peer_pk = pc, signal["call_id"], sender_pk
         self._remote_set = False
         self._out_track = None
+        self._offer_fp = fp
+        self._call_started = time.monotonic()
+        self._connected_at = self._disconnected_at = None
         if self._out_track_factory is not None:
             track = self._out_track_factory(pc)
             if track is not None:
@@ -537,14 +662,25 @@ class Layer2CallEndpoint:
         @pc.on("connectionstatechange")
         async def on_state():
             print(f"[{self.bot}] layer2 webrtc {pc.connectionState}", flush=True)
+            if pc.connectionState == "connected" and pc is self.pc:
+                self._connected_at = time.monotonic()
+                self._disconnected_at = None
+            elif pc.connectionState == "disconnected" and pc is self.pc:
+                self._disconnected_at = time.monotonic()
             if pc.connectionState in ("closed", "failed"):
                 self._clear(pc)
 
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
         self._remote_set = True
         pending, self._pending_ice = self._pending_ice, []
-        for cand in pending:
-            await self._add_ice(cand)
+        mine = [e for e in pending
+                if isinstance(e, dict) and e.get("call_id") == self.call_id
+                and e.get("peer") == self.peer_pk]
+        if len(mine) != len(pending):
+            print(f"[{self.bot}] layer2 dropped {len(pending) - len(mine)} "
+                  f"buffered ICE for other calls", flush=True)
+        for e in mine:
+            await self._add_ice(e["candidate"])
         answer_sdp = await self._make_answer(pc)
         await self._send_signal(sender_pk, {"type": "answer",
                                             "call_id": self.call_id,

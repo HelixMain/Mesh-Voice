@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -231,11 +232,124 @@ async def test_call():
         pass
 
 
+async def test_stale_and_busy():
+    """Live-relay wedge (2026-12-13): replayed/stale offers on subscribe
+    must not seize the endpoint, duplicates answer once, and a call
+    whose peer never connects gets reaped so busy clears."""
+    caller_sk = os.urandom(32)
+    caller2_sk = os.urandom(32)
+    bot_sk = os.urandom(32)
+    bot_pub = pubkey_hex(bot_sk)
+    sent = []
+
+    async def send_event(event):
+        sent.append(event)
+
+    def count_answers(sk):
+        n = 0
+        for ev in sent:
+            try:
+                text, _ = decrypt_signal_event(ev, sk)
+                if json.loads(text).get("type") == "answer":
+                    n += 1
+            except Exception:
+                pass
+        return n
+
+    endpoint = Layer2CallEndpoint("stale-bot", bot_sk, send_event)
+    pcs = []
+
+    async def fresh_sdp():
+        pc = RTCPeerConnection()
+        pcs.append(pc)
+        player = MediaPlayer(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "greeting.mp3"))
+        pc.addTrack(player.audio)
+        await pc.setLocalDescription(await pc.createOffer())
+        return pc.localDescription.sdp
+
+    async def wait_for(cond, timeout=12):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cond():
+                return True
+            await asyncio.sleep(0.1)
+        return cond()
+
+    # 1) Stale replayed offer (relay history): ignored, never busy.
+    sdp_a = await fresh_sdp()
+    stale_ev = build_signal_event(
+        caller_sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": "stalecall00000000001", "sdp": sdp_a}),
+        created_at=int(time.time()) - 3600)
+    await endpoint.handle_event(stale_ev)
+    await asyncio.sleep(0.3)
+    check("stale offer ignored (no call, no answer)",
+          endpoint.pc is None and count_answers(caller_sk) == 0)
+
+    # 2) Fresh offer answered once; same event replayed and same offer
+    #    re-wrapped both deduped.
+    ev1 = build_signal_event(
+        caller_sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": "dupcall0000000000001", "sdp": sdp_a}))
+    await endpoint.handle_event(ev1)
+    check("fresh offer answered", await wait_for(
+        lambda: count_answers(caller_sk) == 1))
+    await endpoint.handle_event(ev1)  # identical wrapper via 2nd relay
+    await asyncio.sleep(0.5)
+    check("duplicate event answered once", count_answers(caller_sk) == 1)
+    ev2 = build_signal_event(
+        caller_sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": "dupcall0000000000001", "sdp": sdp_a}))
+    await endpoint.handle_event(ev2)  # fresh wrapper, same call+sdp
+    await asyncio.sleep(0.5)
+    check("duplicate offer (same call_id) answered once",
+          count_answers(caller_sk) == 1 and endpoint.pc is not None)
+
+    # 3) Peer never connects (replayed offer's browser is gone): the
+    #    reaper clears busy within the connect timeout.
+    endpoint.connect_timeout_s = 2
+    check("never-connected stale call reaped, busy cleared",
+          await wait_for(lambda: endpoint.pc is None))
+
+    # 4) A new caller is answered after the reap.
+    sdp_b = await fresh_sdp()
+    await endpoint.handle_event(build_signal_event(
+        caller2_sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": "callb0000000000000001",
+             "sdp": sdp_b})))
+    check("new offer after reaped busy answered", await wait_for(
+        lambda: count_answers(caller2_sk) == 1 and endpoint.pc is not None))
+
+    # 5) Hangup teardown clears busy; the next offer answers too.
+    await endpoint.handle_event(build_signal_event(
+        caller2_sk, bot_pub, json.dumps(
+            {"type": "hangup", "call_id": "callb0000000000000001",
+             "reason": "bye"})))
+    await asyncio.sleep(0.5)
+    check("hangup teardown clears busy", endpoint.pc is None)
+    sdp_a2 = await fresh_sdp()
+    await endpoint.handle_event(build_signal_event(
+        caller_sk, bot_pub, json.dumps(
+            {"type": "offer", "call_id": "call_a2000000000000002",
+             "sdp": sdp_a2})))
+    check("offer after hangup teardown answered", await wait_for(
+        lambda: count_answers(caller_sk) == 2))
+
+    await endpoint._close_pc()
+    for pc in pcs:
+        try:
+            await pc.close()
+        except Exception:
+            pass
+
+
 async def main():
     test_crypto()
     test_curve_separation()
     try:
         await asyncio.wait_for(test_call(), timeout=90)
+        await asyncio.wait_for(test_stale_and_busy(), timeout=90)
     except Exception as e:
         check(f"loopback call completed ({e!r})", False)
     failed = [n for n, ok in CHECKS if not ok]

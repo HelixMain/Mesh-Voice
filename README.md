@@ -96,13 +96,20 @@ over a Nostr relay.
   waits for gathering to complete (SDP carries candidates) instead
   of trickling out; incoming trickle is fully handled. Inbound video
   is drained/discarded (no camera/avatar track on this door), and
+  Live-relay hardening: signals older than 120 s (wrapper
+  `created_at`) are dropped as stale, duplicate events/offers
+  (same event id, or same call+peer+sdp via a second relay) are
+  answered once, pre-offer ICE is scoped to its call, and a call
+  whose peer never connects (30 s) or stays disconnected (15 s)
+  is reaped so busy state clears — a replayed offer on subscribe
+  can no longer wedge later real calls.
   `chat` data-channel text is routed through the speech pipeline
   (`SpeechPipeline.process_text`): the agent reply is queued as
   spoken audio on the same call and also sent back as text on the
   channel (needs `--speech`; without it chat is logged only, and
   the Meshenger door's data channel stays log/hangup-only).
 
-Verified 2026-12-13: `test_layer2.py` PASS 19/19 (official NIP-44
+Verified 2026-12-13: `test_layer2.py` PASS 27/27 (official NIP-44
 vector; kind-1059 roundtrip; Agent-Mesh-shaped loopback call with
 pre-offer trickle, audio, chat, renegotiation, hangup; tamper and
 curve-separation checks). The Python crypto was also cross-checked

@@ -491,7 +491,11 @@ def main():
                             sockets.add(ws)
                             backoff = 2.0
                             print(f"[{ep.bot}] layer2 relay connected {url}", flush=True)
-                            since = int(time.time()) - 300
+                            # Match MAX_SIGNAL_AGE_S in nostr_layer2:
+                            # older relay history is stale by definition
+                            # and replayed offers there must not seize
+                            # the endpoint on subscribe.
+                            since = int(time.time()) - 120
                             await ws.send(json.dumps(
                                 ["REQ", sub, {"kinds": [1059], "#p": [adapter.pubkey],
                                               "since": since}]))
