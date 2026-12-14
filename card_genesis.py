@@ -35,6 +35,7 @@ binding that lacks or contradicts the SID/CARD reference.
 """
 
 import base64
+import calendar
 import hashlib
 import json
 import re
@@ -144,6 +145,258 @@ def validate_identity(sid_id, acting_hash, card_id="") -> dict:
         raise CardError(f"card_id malformed, got {card_id!r}")
     return {"sid_id": sid_id, "card_id": card_id,
             "acting_hash": normalize_acting_hash(acting_hash)}
+
+
+# ------------------------------------------------ canonical identity binding
+# helix.agent-identity-binding/1 (OMO agent-os/contracts/agent-identity-binding
+# .json, landed 9cf5108). The genesis signature attests the genesis, not the
+# (sid_id, card_id, acting_hash) triple, so the triple also gets its own signed
+# record. Field set, canonical byte rule and refusal order follow the contract
+# exactly; the contract's own mesh fixture verifies against this code.
+BINDING_SCHEMA = "helix.agent-identity-binding/1"
+BINDING_DOORS = ("browser", "mesh", "telephone")
+BINDING_REQUIRED = ("schema", "sid_id", "card_id", "acting_hash", "pubkey",
+                    "door", "issued_at", "signer_pubkey", "signature")
+BINDING_OPTIONAL = ("expires_at", "carrier")
+BINDING_CARRIER_KINDS = ("nostr-kind0", "card-genesis", "registry-file")
+BINDING_ALGS = ("ed25519", "secp256k1-xonly")
+BINDING_ENCODINGS = ("hex", "bech32")
+CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
+RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+
+
+def rfc3339(ts: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+def parse_rfc3339(text) -> int:
+    if not isinstance(text, str) or not RFC3339_RE.match(text):
+        raise CardError(f"not an RFC 3339 UTC timestamp, got {text!r}")
+    clean = text.split(".")[0].rstrip("Z")
+    return calendar.timegm(time.strptime(clean, "%Y-%m-%dT%H:%M:%S"))
+
+
+def binding_body(record) -> str:
+    """The signed bytes: the record minus signature and carrier, sorted at
+    every level, compact, UTF-8, no ASCII escaping."""
+    if not isinstance(record, dict):
+        raise CardError("binding record must be an object")
+    body = {k: v for k, v in record.items() if k not in ("signature", "carrier")}
+    return canonical_json(body)
+
+
+def binding_digest(record) -> str:
+    return hashlib.sha256(binding_body(record).encode("utf-8")).hexdigest()
+
+
+def build_binding_record(card: dict, seed: bytes, *, door: str = "mesh",
+                         issued_at=None, expires_at=None, signer_seed=None,
+                         carrier_ref: str | None = None) -> dict:
+    """Sign the canonical (sid_id, card_id, acting_hash) triple for this card.
+
+    `seed` is the Ed25519 issuer seed of the genesis: it is also the Door-1
+    runtime key, and it is what `signer_pubkey` states. `signer_seed` lets a
+    provisioned company identity key sign instead, in which case the genesis
+    issuer stays the runtime key and the two differ, as the contract expects.
+    """
+    signer_sk = SigningKey(signer_seed if signer_seed is not None else seed)
+    signer_pk = bytes(signer_sk.verify_key).hex()
+    if len(seed) != 32:
+        raise CardError("Meshenger seed must be 32 bytes")
+    issuer_pk = bytes(SigningKey(seed).verify_key).hex()
+    if card.get("identity") != issuer_pk:
+        raise CardError("card is not issued by this seed")
+    if door not in BINDING_DOORS:
+        raise CardError(f"unknown door {door!r}")
+    sid_id, card_id, acting = _card_triple(card)
+    now = int(time.time())
+    record = {
+        "schema": BINDING_SCHEMA,
+        "sid_id": sid_id,
+        "card_id": card_id,
+        "acting_hash": acting,
+        "pubkey": {"alg": "ed25519", "encoding": "hex", "value": issuer_pk},
+        "door": door,
+        "issued_at": rfc3339(issued_at if issued_at is not None else now),
+        "signer_pubkey": signer_pk,
+    }
+    if expires_at is not None:
+        record["expires_at"] = rfc3339(expires_at)
+    if carrier_ref:
+        record["carrier"] = {"kind": "card-genesis", "ref": str(carrier_ref)}
+    record["signature"] = signer_sk.sign(
+        binding_body(record).encode("utf-8")).signature.hex()
+    return record
+
+
+def _card_triple(card) -> tuple:
+    """sid_id, card_id, canonical acting_hash from a verified genesis."""
+    bindings = card.get("bindings") or []
+    if not bindings or not isinstance(bindings[0], dict):
+        raise CardError("card carries no binding to read the identity from")
+    sid_id = bindings[0].get("sid_id")
+    if not isinstance(sid_id, str) or not SID_ID_RE.match(sid_id):
+        raise CardError("card binding lacks a valid SID id")
+    card_id = bindings[0].get("card_id") or ""
+    if not card_id or not CARD_ID_RE.match(card_id):
+        raise CardError("card binding lacks a valid card_id")
+    acting = normalize_acting_hash(bindings[0].get("acting_hash"))
+    return sid_id, card_id, acting
+
+
+def _binding_shape_error(record) -> str | None:
+    if not isinstance(record, dict):
+        return "binding record missing"
+    extra = set(record) - set(BINDING_REQUIRED) - set(BINDING_OPTIONAL)
+    if extra:
+        return f"binding record carries unknown fields {sorted(extra)}"
+    missing = [k for k in BINDING_REQUIRED if k not in record]
+    if missing:
+        return f"binding record lacks {missing}"
+    if record["schema"] != BINDING_SCHEMA:
+        return f"unknown binding schema {record['schema']!r}"
+    if not isinstance(record["sid_id"], str) or             not SID_ID_RE.match(record["sid_id"]):
+        return "binding sid_id malformed (need sid_... underscore form)"
+    if not isinstance(record["card_id"], str) or             not CARD_ID_RE.match(record["card_id"]):
+        return "binding card_id malformed"
+    if not isinstance(record["acting_hash"], str) or             not HEX64.match(record["acting_hash"]):
+        return "binding acting_hash must be bare lowercase 64-hex (no sha256:)"
+    pk = record["pubkey"]
+    if not isinstance(pk, dict) or set(pk) != {"alg", "encoding", "value"}:
+        return "binding pubkey must be {alg, encoding, value}"
+    if pk.get("alg") not in BINDING_ALGS:
+        return f"binding pubkey alg not allowed: {pk.get('alg')!r}"
+    if pk.get("encoding") not in BINDING_ENCODINGS:
+        return f"binding pubkey encoding not allowed: {pk.get('encoding')!r}"
+    if not isinstance(pk.get("value"), str) or not 16 <= len(pk["value"]) <= 128:
+        return "binding pubkey value malformed"
+    if record["door"] not in BINDING_DOORS:
+        return f"binding door not allowed: {record['door']!r}"
+    try:
+        parse_rfc3339(record["issued_at"])
+        if "expires_at" in record:
+            parse_rfc3339(record["expires_at"])
+    except CardError as e:
+        return str(e)
+    if not isinstance(record["signer_pubkey"], str) or             not HEX64.match(record["signer_pubkey"]):
+        return "binding signer_pubkey must be 64-hex ed25519"
+    sig = record["signature"]
+    if not isinstance(sig, str) or not re.fullmatch(r"[0-9a-f]{128}", sig):
+        return "binding signature must be 128 hex"
+    carrier = record.get("carrier")
+    if carrier is not None:
+        if not isinstance(carrier, dict) or set(carrier) - {"kind", "ref"} or \
+                carrier.get("kind") not in BINDING_CARRIER_KINDS:
+            return "binding carrier must be {kind, ref} with a known kind"
+        if not isinstance(carrier.get("ref", ""), str) or \
+                len(carrier.get("ref", "")) > 256:
+            return "binding carrier ref malformed"
+    return None
+
+
+def verify_binding_record(record, *, card=None, expected_door: str = "mesh",
+                          pinned_signer=None, expected_sid_id=None,
+                          expected_acting_hash=None, now=None) -> dict:
+    """Verify a helix.agent-identity-binding/1 record, fail closed.
+
+    Refusal order is the contract's: schema, shape and extra fields, signature
+    against the pinned signer (never the signer named in the record itself),
+    acting_hash recomputed from the card, door, expiry/issued skew, and finally
+    agreement with the card's own triple.
+    """
+    shape = _binding_shape_error(record)
+    if shape:
+        return {"ok": False, "reason": shape}
+    now = int(now if now is not None else time.time())
+
+    signer = record["signer_pubkey"].lower()
+    if pinned_signer is not None:
+        # A provisioned identity key (the contract's company key) is pinned by
+        # the reader from provisioning; the record may not name its own trust
+        # anchor, so the pin decides and nothing else is accepted.
+        if str(pinned_signer).lower() != signer:
+            return {"ok": False,
+                    "reason": "binding signer_pubkey is not the pinned identity key"}
+    elif card is not None and str(card.get("identity", "")).lower() != signer:
+        return {"ok": False,
+                "reason": "binding was not signed by the card's issuer key"}
+    try:
+        VerifyKey(from_hex(signer)).verify(
+            binding_body(record).encode("utf-8"), from_hex(record["signature"]))
+    except (CryptoError, ValueError, CardError):
+        return {"ok": False, "reason": "binding signature does not verify"}
+
+    if record["door"] != expected_door:
+        return {"ok": False,
+                "reason": f"binding is for the {record['door']} door, not {expected_door}"}
+    try:
+        issued = parse_rfc3339(record["issued_at"])
+        if issued > now + MAX_CLOCK_SKEW_S:
+            return {"ok": False, "reason": "binding issued in the future"}
+        if "expires_at" in record and parse_rfc3339(record["expires_at"]) <= now:
+            return {"ok": False, "reason": "binding expired"}
+    except CardError as e:
+        return {"ok": False, "reason": str(e)}
+    if "expires_at" in record and \
+            parse_rfc3339(record["expires_at"]) < issued:
+        return {"ok": False, "reason": "binding expires before it was issued"}
+
+    # The triple is cross-checked against the card, never trusted from the
+    # record alone: a record can be old, a card cannot lie about its bytes.
+    if card is not None:
+        try:
+            sid_id, card_id, acting = _card_triple(card)
+        except CardError as e:
+            return {"ok": False, "reason": str(e)}
+        if record["sid_id"] != sid_id:
+            return {"ok": False, "reason": "binding SID does not match the card"}
+        if record["card_id"] != card_id:
+            return {"ok": False, "reason": "binding card_id does not match the card"}
+        if record["acting_hash"] != acting:
+            return {"ok": False,
+                    "reason": "binding acting_hash does not match the card"}
+        pk = record["pubkey"]
+        if pk["alg"] == "ed25519" and pk["encoding"] == "hex" and \
+                pk["value"].lower() != str(card.get("identity", "")).lower():
+            return {"ok": False,
+                    "reason": "binding pubkey is not the card's runtime identity key"}
+    if expected_sid_id and record["sid_id"] != expected_sid_id:
+        return {"ok": False, "reason": "binding SID is not this endpoint's"}
+    if expected_acting_hash and record["acting_hash"] != \
+            normalize_acting_hash(expected_acting_hash):
+        return {"ok": False, "reason": "binding CARD acting_hash is stale/mismatched"}
+    return {"ok": True, "source": "record", "sid_id": record["sid_id"],
+            "card_id": record["card_id"], "acting_hash": record["acting_hash"],
+            "signer_pubkey": signer, "door": record["door"]}
+
+
+def verify_identity_binding(card, record=None, *, pinned_signer=None,
+                            expected_door: str = "mesh", expected_sid_id=None,
+                            expected_acting_hash=None, now=None) -> dict:
+    """Accept either carrier: the signed canonical record, or the genesis's own
+    signed identity fields. Both are checked against the card's triple, and a
+    record must agree with the genesis it travels with."""
+    if record is not None:
+        return verify_binding_record(
+            record, card=card, expected_door=expected_door,
+            pinned_signer=pinned_signer, expected_sid_id=expected_sid_id,
+            expected_acting_hash=expected_acting_hash, now=now)
+    if not isinstance(card, dict):
+        return {"ok": False,
+                "reason": "no identity carrier: neither a signed record nor a card"}
+    try:
+        sid_id, card_id, acting = _card_triple(card)
+    except CardError as e:
+        return {"ok": False, "reason": f"genesis carries no identity: {e}"}
+    if expected_sid_id and sid_id != expected_sid_id:
+        return {"ok": False, "reason": "genesis SID is not this endpoint's"}
+    if expected_acting_hash and acting != normalize_acting_hash(
+            expected_acting_hash):
+        return {"ok": False,
+                "reason": "genesis CARD acting_hash is stale/mismatched"}
+    return {"ok": True, "source": "genesis", "sid_id": sid_id,
+            "card_id": card_id, "acting_hash": acting,
+            "signer_pubkey": str(card.get("identity", "")).lower(), "door": None}
 
 
 def build_card(seed: bytes, nostr_pubkey_hex: str, *, relays=(),

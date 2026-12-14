@@ -466,11 +466,17 @@ class Layer2CallEndpoint:
     rides on every answer payload in the shared adapter's `card` field, so a
     caller can authenticate mesh-voice before audio starts. `caps` is the
     declared capability set for this door (same `caps` field).
+
+    `binding` is the canonical helix.agent-identity-binding/1 record
+    (card_genesis.build_binding_record): the (sid_id, card_id, acting_hash)
+    triple with its own signature, since the genesis signature attests the
+    genesis, not the triple. It rides beside the card on the answer as
+    `binding`; a caller may present either carrier for its own identity.
     """
 
     def __init__(self, bot, nostr_sk, send_event, out_track_factory=None,
                  audio_handler=None, data_handler=None, card=None,
-                 card_verifier=None, caps=None):
+                 card_verifier=None, caps=None, binding=None):
         self.bot = bot
         self.sk = nostr_sk
         self.pubkey = pubkey_hex(nostr_sk)
@@ -479,6 +485,7 @@ class Layer2CallEndpoint:
         self._audio_handler = audio_handler
         self._data_handler = data_handler
         self.card = card
+        self.binding = binding
         self._card_verifier = card_verifier
         self.caps = dict(caps or MESHENGER_ABILITIES)
         self._sessions = {}         # (call_id, peer) -> live CallSession
@@ -542,6 +549,8 @@ class Layer2CallEndpoint:
         if with_card:
             if self.card is not None:
                 body["card"] = self.card
+            if self.binding is not None:
+                body["binding"] = self.binding
             body["caps"] = self.caps
         event = build_signal_event(self.sk, peer_pk, json.dumps(body))
         await self._send_event(event)

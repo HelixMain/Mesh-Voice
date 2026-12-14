@@ -131,6 +131,12 @@ def main():
                 expiry=int(time.time()) + args.expiry_days * 86400,
                 sid_id=identity["sid_id"], card_id=identity["card_id"],
                 acting_hash=identity["acting_hash"])
+        record = None
+        if identity and card:
+            from card_genesis import build_binding_record
+            record = build_binding_record(
+                card, seed, carrier_ref=card["fingerprint"][:16],
+                expires_at=int(time.time()) + args.expiry_days * 86400)
         manifest = build_manifest(
             seed, agent_id=args.agent_id or args.bot, name=args.name,
             addresses=args.ip, expiry=int(time.time()) + args.expiry_days * 86400,
@@ -165,6 +171,22 @@ def main():
                         border=4).save(cqr)
             print(f"card genesis fp={card['fingerprint']} written to "
                   f"{cqr} + {cjson}", file=sys.stderr)
+            if record is not None:
+                # The record does not fit in the manifest QR (version 41), so
+                # like the card it is published as its own signed QR; the
+                # manifest JSON file also carries it, where size is not a
+                # constraint, and its signature covers it there.
+                bjson = os.path.join(QR_DIR, f"{args.bot}-binding.json")
+                with open(bjson, "w") as f:
+                    json.dump(record, f, indent=2)
+                bpng = os.path.join(QR_DIR, f"{args.bot}-binding.png")
+                _bp = _b64.urlsafe_b64encode(
+                    canonical_json(record).encode("utf-8")).decode("ascii")
+                qrcode.make("helix-identity-binding:v1:" + _bp.rstrip("="),
+                            box_size=10, border=4).save(bpng)
+                print(f"identity binding record ({record['schema']}, door="
+                      f"{record['door']}, signer={record['signer_pubkey'][:16]}…) "
+                      f"written to {bpng} + {bjson}", file=sys.stderr)
 
 
 if __name__ == "__main__":

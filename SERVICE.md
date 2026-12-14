@@ -188,6 +188,7 @@ Nostr key changes, then restart:
 ./venv/bin/python test_layer2.py         # 51 checks: call, stale, reconnect, multi-peer
 ./venv/bin/python test_card_genesis.py   # 25 checks: card accept, refusals, QR pinning
 ./venv/bin/python test_nip17_wrap.py     # 13 checks: inbound 3-layer NIP-17 unwrap
+./venv/bin/python test_identity_binding.py  # 38 checks: helix.agent-identity-binding/1
 ./venv/bin/python test_contact_manifest.py  # 26 checks: manifest + identity binding
 # phone: Meshenger contact "Mesh Voice" online -> Call -> greeting, then speak
 ```

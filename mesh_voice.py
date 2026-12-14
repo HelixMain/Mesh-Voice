@@ -73,6 +73,8 @@ from nostr_layer2 import (
 
 from card_genesis import (
     CardError,
+    build_binding_record,
+    verify_binding_record,
     MESHENGER_ABILITIES,
     build_card,
     card_label,
@@ -358,6 +360,36 @@ class VoiceEndpoint:
             print(f"[{self.bot}] audio track ended after {frames} frames ({e})", flush=True)
 
 
+def resolve_binding(card, seed, bot, *, door="mesh", qr_dir=QR_DIR,
+                    expiry_days=90):
+    """Prefer the published identity-binding record, same reason as the card:
+    a caller may have pinned the record from qr/<bot>-binding.json, so the one
+    on the answer should be the same object, not a re-signed lookalike."""
+    path = os.path.join(qr_dir, f"{bot}-binding.json")
+    if os.path.isfile(path):
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            verdict = verify_binding_record(
+                record, card=card, expected_door=door,
+                pinned_signer=card.get("identity"))
+        except (OSError, ValueError) as e:
+            verdict = {"ok": False, "reason": f"unreadable ({e})"}
+        if verdict.get("ok"):
+            print(f"[{bot}] identity binding loaded from {path} "
+                  f"(door={record['door']} issued={record['issued_at']})",
+                  flush=True)
+            return record
+        print(f"[{bot}] published binding record ignored "
+              f"({verdict.get('reason')}); signing a new one. Regenerate with: "
+              f"gen_bot_qr.py --bot {bot} --manifest --sid-id … --acting-hash …",
+              flush=True)
+    return build_binding_record(
+        card, seed, door=door,
+        expires_at=int(time.time()) + expiry_days * 86400,
+        carrier_ref=card["fingerprint"][:16])
+
+
 def main():
     ap = argparse.ArgumentParser(description="Meshenger-compatible voice endpoint for a bot")
     ap.add_argument("--bot", required=True)
@@ -635,6 +667,24 @@ def main():
                       f"sid={identity['sid_id']} "
                       f"acting_hash={identity['acting_hash'][:16]}…",
                       flush=True)
+            # Canonical binding record: our Ed25519 issuer key signs the
+            # (sid_id, card_id, acting_hash) triple itself, so the fact does
+            # not rest on a genesis signature that attests something else.
+            our_binding = None
+            if our_card is not None:
+                try:
+                    our_binding = resolve_binding(
+                        our_card, seed, ep.bot,
+                        expiry_days=args.card_expiry_days)
+                except CardError as e:
+                    sys.exit(f"identity binding: {e}; refusing to serve")
+                print(f"[{ep.bot}] identity binding {our_binding['schema']} "
+                      f"door={our_binding['door']} "
+                      f"signer={our_binding['signer_pubkey'][:16]}… "
+                      f"pubkey={our_binding['pubkey']['alg']}/"
+                      f"{our_binding['pubkey']['encoding']} "
+                      f"issued={our_binding['issued_at']}",
+                      flush=True)
 
             def card_check(card_obj, sender_pk):
                 return verify_card(
@@ -649,7 +699,7 @@ def main():
                 ep.bot, nostr_sk, send_event,
                 out_track_factory=out_track_factory,
                 audio_handler=audio_handler, data_handler=data_handler,
-                card=our_card,
+                card=our_card, binding=our_binding,
                 card_verifier=card_check if args.require_card else None)
             adapter_holder[0] = adapter
             print(f"[{ep.bot}] layer2 on: nostr_pub={adapter.pubkey} "

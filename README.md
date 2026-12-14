@@ -242,6 +242,50 @@ Honest gap: the real-device LAN proof (T06/T10 — a physical Meshenger phone
 calling this endpoint WAN-free on a LAN) is still unverified; it needs a
 physical phone + LAN setup. Loopback `test_phone.py` remains the local proof.
 
+## Canonical identity binding record (helix.agent-identity-binding/1)
+
+The SID/CARD fields above are signed *into the genesis*, which means that
+signature attests the genesis, not the `(sid_id, card_id, acting_hash)` fact.
+The same triple therefore also gets its own signed record, byte-compatible
+with OMO's `agent-os/contracts/agent-identity-binding.json` (commit `9cf5108`),
+so the browser, mesh and telephone doors can verify one shape:
+
+```json
+{"schema":"helix.agent-identity-binding/1","sid_id":"sid_mesh-voice-bot",
+ "card_id":"dna_meshvoice0001","acting_hash":"<bare 64 hex>",
+ "pubkey":{"alg":"ed25519","encoding":"hex","value":"<door key>"},
+ "door":"mesh","issued_at":"2026-12-14T06:04:54Z","expires_at":"...",
+ "signer_pubkey":"<ed25519 hex>","signature":"<128 hex>",
+ "carrier":{"kind":"card-genesis","ref":"<card fp prefix>"}}
+```
+
+- **Signed bytes:** the record minus `signature` and `carrier`, JSON keys
+  sorted at every level, compact, UTF-8. OMO's own three fixtures verify
+  against this code, and our records verify against their canonicaliser.
+- **Which key signs:** `signer_pubkey` is the endpoint's Ed25519 issuer key,
+  the same key as `card.identity` (the Meshenger Door-1 device key). The Nostr
+  secp256k1 key stays bound *separately* inside the genesis `bindings[]` and
+  never signs the record; the two curves are never derived from each other. A
+  verifier pins `signer_pubkey` from the card/provisioning, never from the
+  record it is validating; a provisioned company key can sign instead
+  (`build_binding_record(..., signer_seed=...)`), and then only the pin is
+  trusted.
+- **Where it travels:** beside the card on the Layer-2 answer (`binding`), in
+  `qr/<bot>-binding.png` + `.json`, and optionally inside a manifest as
+  `identity_binding`. The full card plus this record overflow one QR, so the
+  card and the record each get their own, as the card already did.
+- **Either carrier is accepted:** a reader may verify the record, or the
+  genesis's own signed identity fields. Both are cross-checked against the
+  card's triple; a record that names another card, SID or acting_hash is
+  refused, and so is a card with no signed triple at all.
+- **Refused, in this order:** unknown schema, shape/extra fields, signature
+  against the pinned signer, acting_hash mismatch with the card, wrong door,
+  expiry/future-dated, disagreement with the card. Nothing about the card or
+  media changes on a refusal.
+
+Test: `./venv/bin/python test_identity_binding.py` (38 checks, includes OMO's
+own fixtures and the refusal set).
+
 ## Identity binding: SID + CARD acting_hash (WAVE 1, section 7B)
 
 A mesh-voice endpoint can be pinned to the character it stands for: a **SID

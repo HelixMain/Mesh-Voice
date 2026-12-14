@@ -441,3 +441,62 @@ Evidence: `test_nip17_wrap.py` 13/13; regressions `test_layer2` 51/51,
 `test_card_genesis` 25/25, `test_contact_manifest` 26/26, `test_pipeline`
 12/12, `test_external_caller` 14/14, `test_phone.py` PASS, real-engine smoke
 PASS.
+
+---
+
+# Canonical cross-door identity binding (D2), implemented 2026-12-14
+
+OMO landed the shared record at `9cf5108` (`helix.agent-identity-binding/1`,
+`agent-os/contracts/agent-identity-binding.json`). D2 said our side was short
+one thing: the genesis signature attests the genesis, not the
+`(sid_id, card_id, acting_hash)` triple, so the triple needed its own signed
+record. It now has one.
+
+**What carries the triple now (either accepted, both cross-checked):**
+1. the signed canonical record (`card_genesis.build_binding_record` /
+   `verify_binding_record`), and
+2. the genesis's own signed identity fields, which stay exactly as they were
+   so Agent-Mesh's fingerprint parity is untouched.
+
+**Byte parity:** OMO's own `infra/fixtures/identity-bindings/{mesh,telephone,
+browser}.json` verify against our canonicaliser, all three doors, and a
+tampered field in each is refused. Our records verify under their rule, and a
+carrier move (`carrier` replaced) does not break a signature.
+
+**Refusal order**, as the contract states it: unknown schema → shape and extra
+fields (exact field set, bare 64-hex acting_hash, `sid_` underscore form) →
+signature against the **pinned** signer (a record never names its own trust
+anchor; with no pin, the card issuer is the pin) → acting_hash/sid_id/card_id
+cross-checked against the card → door (`mesh`) → expiry and issued-at skew →
+disagreement with the card. A manifest that embeds a record re-verifies it on
+every read, and a record whose `carrier.ref` is not a prefix of the manifest's
+`card_fingerprint` is refused as pointing at another card.
+
+**Which key signs (the question Bino asked):** `signer_pubkey` is the
+endpoint's **Ed25519 issuer key**, the same key as `card.identity` and the
+Meshenger Door-1 device key (`455670ba8b4b5971…` on this host). The Nostr
+secp256k1 key stays bound inside the genesis `bindings[]` and never signs the
+record; curves are never derived from each other. `build_binding_record`
+accepts `signer_seed=` for a provisioned company identity key, and then
+`signer_pubkey ≠ pubkey` as the contract's mesh fixture shows; verification
+then trusts only the pin.
+
+**Carrier split:** a full card (~1.1 KB) plus this record (~500 B) overflow one
+QR (version 41), so the record ships as its own signed QR
+(`qr/<bot>-binding.png|json`), beside the card QR, and rides on the Layer-2
+answer as `binding` next to `card`. A manifest may embed it as
+`identity_binding` when it does not also embed the card.
+
+**Found while wiring it:** `verify_identity_binding(card=None, record=None)`
+crashed instead of refusing (now a clear fail-closed refusal), and the
+manifest generator initially shipped a record with no card to cross-check
+(`build_manifest` now requires the card, embedded or passed as
+`binding_card=`, and verifies it before publication).
+
+Evidence: `test_identity_binding.py` 38/38 (OMO fixture parity, shape,
+signature, carrier move, provisioned signer, and the full refusal set);
+regressions `test_card_genesis` 25/25, `test_contact_manifest` 26/26,
+`test_layer2` 51/51, `test_nip17_wrap` 13/13, `test_pipeline` 12/12,
+`test_external_caller` 14/14, `test_phone.py` PASS; service restarted on HEAD,
+pid 3735728, `127.0.0.1:10001`, serving the published card `fp=80bf36aa…` with
+its published record (`signer=455670ba8b4b5971…`, `issued=2026-12-14T06:04:54Z`).

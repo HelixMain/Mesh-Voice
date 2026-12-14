@@ -167,7 +167,9 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
                    identity: dict | None = None, card: dict | None = None,
                    card_fingerprint: str | None = None,
                    nostr_pubkey_hex: str | None = None, relays=(),
-                   discovery_url: str = "") -> dict:
+                   discovery_url: str = "",
+                   binding_record: dict | None = None,
+                   binding_card: dict | None = None) -> dict:
     """Build + sign a manifest. `seed` is the existing Meshenger Ed25519 seed.
 
     A Nostr pubkey, when given, is taken as-is from outside (its own keypair);
@@ -237,6 +239,27 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
                 card_fingerprint.lower() != card["fingerprint"].lower():
             raise ManifestError("card_fingerprint does not match the embedded card")
         card_fingerprint = card["fingerprint"]
+    # Canonical identity binding (helix.agent-identity-binding/1): the triple
+    # gets its own signature, because a genesis signature attests the genesis,
+    # not the (sid_id, card_id, acting_hash) fact. Verified against the card
+    # before it is published, so a manifest cannot ship a bad record.
+    if binding_record is not None:
+        from card_genesis import verify_binding_record
+        # The card this record binds is cross-checked even when it is not
+        # embedded in the manifest (the full card rides in its own QR).
+        ref_card = card if card is not None else binding_card
+        if ref_card is None:
+            raise ManifestError(
+                "binding_record needs the card it binds (nothing to cross-check)")
+        verdict = verify_binding_record(
+            binding_record, card=ref_card, expected_door="mesh",
+            expected_sid_id=ident["sid_id"] if ident else None,
+            expected_acting_hash=ident["acting_hash"] if ident else None)
+        if not verdict.get("ok"):
+            raise ManifestError(f"binding_record refused: {verdict.get('reason')}")
+        if ident is None:
+            raise ManifestError("binding_record requires an identity block")
+
     if card_fingerprint is not None:
         if not re.fullmatch(r"[0-9a-fA-F]{64}", str(card_fingerprint)):
             raise ManifestError("card_fingerprint must be a 64-hex sha256 digest")
@@ -256,6 +279,7 @@ def build_manifest(seed: bytes, *, agent_id: str, name: str, addresses,
         **({"identity": ident} if ident else {}),
         **({"card": card} if card is not None else {}),
         **({"card_fingerprint": card_fingerprint} if card_fingerprint else {}),
+        **({"identity_binding": binding_record} if binding_record else {}),
         "transports": {
             "meshenger": {"addresses": list(addresses), "port": MESHENGER_PORT},
             **({"nostr": {"relays": list(relays)}} if relays else {}),
@@ -380,6 +404,28 @@ def verify_manifest(manifest, now: int | None = None,
             raise ManifestError(f"embedded card refused: {verdict.get('reason')}")
         if embedded_card.get("identity") != issuer_pub.hex():
             raise ManifestError("embedded card is not issued by this manifest issuer")
+    record = manifest.get("identity_binding")
+    if record is not None:
+        from card_genesis import verify_binding_record
+        if identity is None:
+            raise ManifestError("identity_binding present without an identity block")
+        verdict = verify_binding_record(
+            record, card=embedded_card, expected_door="mesh", now=now,
+            expected_sid_id=identity.get("sid_id"),
+            expected_acting_hash=identity.get("acting_hash"))
+        if not verdict.get("ok"):
+            raise ManifestError(f"identity_binding refused: {verdict.get('reason')}")
+        if embedded_card is None and (
+                record["sid_id"] != identity["sid_id"] or
+                record["acting_hash"] != normalize_acting_hash(
+                    identity["acting_hash"])):
+            raise ManifestError(
+                "identity_binding disagrees with the manifest's identity block")
+        if card_fingerprint and (record.get("carrier") or {}).get("ref") and \
+                not str(card_fingerprint).lower().startswith(
+                    record["carrier"]["ref"].lower()):
+            raise ManifestError(
+                "identity_binding points at a different card than card_fingerprint")
     return body
 
 
@@ -392,6 +438,20 @@ def verify_endpoint_identity(manifest, *, sid_id: str | None = None,
     raises: the endpoint then refuses to serve. Returns the identity."""
     body = verify_manifest(manifest, now=now, require_identity=True)
     ident = validate_identity(body["identity"])
+    # Accept either carrier: the signed canonical record, or a genesis whose
+    # own signed identity fields carry the triple. A manifest that carries
+    # neither still binds its keys to the triple through the signed `subject`
+    # in every binding proof, which verify_manifest already checked.
+    record = body.get("identity_binding")
+    if record is not None or body.get("card") is not None:
+        from card_genesis import verify_identity_binding
+        verdict = verify_identity_binding(
+            body.get("card"), record, expected_door="mesh", now=now,
+            expected_sid_id=ident["sid_id"],
+            expected_acting_hash=ident["acting_hash"])
+        if not verdict.get("ok"):
+            raise ManifestError(
+                f"identity binding refused ({verdict.get('reason')})")
     if sid_id is not None and ident["sid_id"] != sid_id:
         raise ManifestError(
             f"sid_id mismatch: endpoint is {sid_id!r}, manifest says {ident['sid_id']!r}")
