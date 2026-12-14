@@ -103,6 +103,22 @@ def main():
         from contact_manifest import build_manifest, encode_qr_payload
         seed = bytes(sk)[:32]
         identity = None
+        # Guard (section 14 finding): regenerating a manifest without the
+        # SID/CARD identity silently replaces an identity-bound manifest
+        # with a discovery-only one, and a --require-identity endpoint then
+        # refuses to restart. Fail closed here instead of clobbering it.
+        _existing = os.path.join(QR_DIR, f"{args.bot}-manifest.json")
+        if not (args.sid_id or args.acting_hash or args.card_id) \
+                and os.path.isfile(_existing):
+            try:
+                with open(_existing) as f:
+                    _prev = json.load(f)
+            except (OSError, ValueError):
+                _prev = {}
+            if _prev.get("identity"):
+                sys.exit(f"refusing to overwrite identity-bound manifest "
+                         f"{_existing} without --sid-id/--acting-hash; "
+                         f"pass the identity args or remove the file first")
         if args.sid_id or args.acting_hash or args.card_id:
             # Half a SID/CARD reference is an error, never a silent pass.
             if not (args.sid_id and args.acting_hash):

@@ -47,6 +47,8 @@ from speech_pipeline import (
     OUT_SR,
     QueuedAudioTrack,
     SpeechPipeline,
+    UnavailableSTT,
+    UnavailableTTS,
     UtteranceCollector,
     make_agent,
     make_stt,
@@ -153,7 +155,15 @@ class VoiceEndpoint:
         self._players = []  # keep MediaPlayers alive for the call duration
 
     async def run(self):
-        server = await asyncio.start_server(self.on_connect, self.bind, self.port)
+        try:
+            server = await asyncio.start_server(self.on_connect,
+                                                self.bind, self.port)
+        except OSError as e:
+            # Named, fail-closed: a bad --bind/--port (e.g. an IP this host
+            # does not own) must say so in one line, not a traceback, and
+            # must not leave a half-started process behind.
+            sys.exit(f"bind: cannot listen on {self.bind}:{self.port} "
+                     f"({e}); refusing to serve")
         print(f"[{self.bot}] listening on {self.bind}:{self.port}", flush=True)
         async with server:
             await server.serve_forever()
@@ -505,14 +515,34 @@ def main():
 
     speech = None
     if args.speech:
-        speech = SpeechPipeline(
-            stt=make_stt(args.stt_backend, args.stt_cmd, args.whisper_model),
-            agent=make_agent(args.agent_cmd),
-            tts=make_tts(args.tts_backend, args.tts_cmd,
-                         args.piper_model, args.piper_bin))
+        try:
+            speech = SpeechPipeline(
+                stt=make_stt(args.stt_backend, args.stt_cmd, args.whisper_model),
+                agent=make_agent(args.agent_cmd),
+                tts=make_tts(args.tts_backend, args.tts_cmd,
+                             args.piper_model, args.piper_bin))
+        except Exception as e:
+            sys.exit(f"speech: {e}; refusing to serve without the requested engine")
         print(f"[{args.bot}] speech pipeline: stt={type(speech.stt).__name__} "
               f"agent={type(speech.agent).__name__} tts={type(speech.tts).__name__}",
               flush=True)
+        # Fail closed instead of serving silent/deaf calls: in --speech mode
+        # the declared engines must resolve, unless the operator explicitly
+        # asked for a no-engine backend with --stt-backend/--tts-backend none.
+        missing = []
+        if isinstance(speech.tts, UnavailableTTS) and args.tts_backend != "none":
+            missing.append(
+                "no Piper voice model found in models/piper/ "
+                "(download en_US-lessac-medium.onnx + .json, see SERVICE.md), "
+                "espeak absent, no --tts-cmd")
+        if isinstance(speech.stt, UnavailableSTT) and args.stt_backend != "none":
+            missing.append(
+                "faster-whisper not importable "
+                "(./venv/bin/python -m pip install -r requirements-speech.txt)")
+        if missing:
+            sys.exit(f"speech: {'; '.join(missing)} "
+                     f"(stt-backend={args.stt_backend} "
+                     f"tts-backend={args.tts_backend}); refusing to serve")
 
     ep = VoiceEndpoint(args.bot, seed, args.bind, args.port,
                        args.ring_seconds, args.greeting, speech=speech)

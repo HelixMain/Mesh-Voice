@@ -39,8 +39,13 @@ from card_genesis import (
 )
 
 CHECKS = []
-OMO = os.path.join(os.path.dirname(HERE), "OMO", "infra", "fixtures",
-                   "identity-bindings")
+SKIPS = []
+# OMO's reference fixtures are an optional cross-repo parity check, not a
+# dependency: a clean checkout of this repo alone must still run its suite.
+# Point MESH_VOICE_OMO_FIXTURES at the directory (or keep the sibling
+# layout) to exercise the nine parity checks.
+OMO = os.environ.get("MESH_VOICE_OMO_FIXTURES") or os.path.join(
+    os.path.dirname(HERE), "OMO", "infra", "fixtures", "identity-bindings")
 
 SEED = hashlib.sha256(b"mesh-voice binding test issuer").digest()
 NOSTR = hashlib.sha256(b"mesh-voice binding test nostr").digest().hex()
@@ -64,7 +69,10 @@ def make_card(sid=SID, card_id=CARD_ID, acting=ACTING, seed=SEED):
 def test_omo_fixture_parity():
     """OMO's own fixtures verify here: same canonical bytes, same signature."""
     if not os.path.isdir(OMO):
-        check("OMO fixtures reachable for parity check", False)
+        SKIPS.append("OMO fixture parity")
+        print(f"SKIP  OMO fixture parity: {OMO} not found "
+              f"(set MESH_VOICE_OMO_FIXTURES to run the 9 cross-repo checks)",
+              flush=True)
         return
     now = 1797763200        # 2026-12-20, after the fixtures' issued_at
     for door in ("mesh", "telephone", "browser"):
@@ -273,7 +281,8 @@ async def main():
     await test_answer_carries_both()
     test_manifest_embedding()
     failed = [n for n, ok in CHECKS if not ok]
-    print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
+    skipped = f", {len(SKIPS)} skipped ({', '.join(SKIPS)})" if SKIPS else ""
+    print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed{skipped}")
     if failed:
         print("FAILED:", failed)
         sys.exit(1)

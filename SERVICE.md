@@ -36,6 +36,11 @@ curl -fLO https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/less
 
 ```bash
 ./venv/bin/python gen_bot_qr.py --bot mesh-voice --name "Mesh Voice" --ip 100.68.40.50
+# WARNING: if the endpoint runs with --require-identity, regenerating the
+# manifest must carry --sid-id/--acting-hash (see Identity binding below):
+# an identity-less regen used to silently replace the identity-bound
+# manifest and the service then refused to restart. gen_bot_qr.py now
+# refuses that overwrite (section 14 finding, 2026-12-14).
 # key: ~/.config/mesh-voice/mesh-voice.key (mode 0600, already generated)
 # QR:  qr/mesh-voice.png (scan with Meshenger to add the contact)
 ```
@@ -188,7 +193,8 @@ Nostr key changes, then restart:
 ./venv/bin/python test_layer2.py         # 51 checks: call, stale, reconnect, multi-peer
 ./venv/bin/python test_card_genesis.py   # 25 checks: card accept, refusals, QR pinning
 ./venv/bin/python test_nip17_wrap.py     # 13 checks: inbound 3-layer NIP-17 unwrap
-./venv/bin/python test_identity_binding.py  # 44 checks: helix.agent-identity-binding/1 (amended)
+./venv/bin/python test_identity_binding.py  # 44 checks with OMO fixtures (35 + 1 skip clean); helix.agent-identity-binding/1 (amended)
+./venv/bin/python test_deploy_recovery.py  # 20 checks: section 14 named fail-closed refusals + kill/restart
 ./venv/bin/python test_contact_manifest.py  # 26 checks: manifest + identity binding
 # phone: Meshenger contact "Mesh Voice" online -> Call -> greeting, then speak
 ```

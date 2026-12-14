@@ -112,11 +112,28 @@ fail-closed guard doing its job, not a bug.
 ./venv/bin/python test_layer2.py                          # 51/51, loopback
 ./venv/bin/python test_card_genesis.py                    # 25/25
 ./venv/bin/python test_nip17_wrap.py                      # 13/13
-./venv/bin/python test_identity_binding.py                # 44/44
+./venv/bin/python test_identity_binding.py                # 44/44 with OMO fixtures, 35/35 + 1 skipped (OMO parity) in a clean checkout
 ./venv/bin/python test_contact_manifest.py                # 26/26
 ./venv/bin/python test_external_caller.py                 # 14/14, real subprocess
+./venv/bin/python test_deploy_recovery.py                 # 20/20, section 14 failure probes
 ./venv/bin/python test_phone.py --bot-pubkey <ed25519 pub hex> --host 127.0.0.1
 ```
+
+### Clean-install / upgrade / recovery exercised 2026-12-14 (section 14)
+
+- Clean install: fresh temp copy + fresh venv, `pip install --no-cache-dir
+  -r requirements-speech.txt` (exit 0, real faster-whisper 1.2.1 + piper-tts
+  1.9.1), Piper voice fetched per SERVICE.md, suite green in the fresh venv
+  (identity binding 35/35 + 1 OMO-parity skip without the sibling OMO repo).
+- Upgrade: 97d8e0f checkout carrying `models/piper/`, `qr/` card + binding
+  upgraded in place to current sources; the published card was loaded, not
+  re-minted (`fp=abad4b36264b1a4d...`, card/binding files byte-identical).
+- Recovery: `test_deploy_recovery.py` proves bad `--bind`, missing
+  identity, missing key and missing Piper model are named fail-closed
+  refusals (no listener), a dropped relay is named and retried while the
+  door keeps listening, and a SIGKILL mid-call restarts clean with a fresh
+  call passing and no stale audio (queues are in-memory; see
+  `test_layer2.py` for reconnect/stale-queue checks).
 
 ## 3b. Start the endpoint
 
