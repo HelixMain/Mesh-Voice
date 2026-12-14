@@ -95,7 +95,14 @@ start_service() {
     owner="$(listener_pid)"
     [ -n "$owner" ] && fail "port $PORT already bound by pid $owner; refusing to start a second listener"
     ./run-service.sh start || fail "run-service.sh start failed; see $REPO/mesh-voice.log"
-    owner="$(listener_pid)"
+    # run-service.sh can match a stale "listening" log line from a previous
+    # run while speech engines are still loading; wait for the real socket.
+    local i
+    for i in $(seq 1 60); do
+        owner="$(listener_pid)"
+        [ -n "$owner" ] && break
+        sleep 0.5
+    done
     [ -n "$owner" ] || fail "nothing listening on $BIND:$PORT after start; see $REPO/mesh-voice.log"
     local want
     want="$(cat "$PIDFILE" 2>/dev/null || true)"
@@ -129,7 +136,9 @@ print(public_key_from_seed(seed).hex())
 
 clean_tree() {
     local dirty
-    dirty="$(git status --porcelain)"
+    # own deploy artifacts (state/lock) never count as a dirty tree: their
+    # .gitignore entries may not exist yet in an older checkout
+    dirty="$(git status --porcelain | grep -v -E '\.deploy[-.](state|lock)' || true)"
     if [ -n "$dirty" ]; then
         echo "$dirty" >&2
         fail "working tree is dirty; refusing to $1 with uncommitted changes (commit or stash first)"
