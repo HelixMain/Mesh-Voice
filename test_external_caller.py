@@ -11,17 +11,21 @@ fake engines allowed for this smoke (StubSTT -> local agent ->
 ToneTTS, see --stt-backend stub / --tts-backend tone): caller audio
 in, spoken-reply audio frames back, hangup signal closes the call.
 
-Also regenerates the signed contact-manifest QR for the mesh-voice
-bot and verifies it loads (JSON + QR payload round-trip).
+Also generates the signed contact-manifest QR for the mesh-voice
+bot in a scratch copy of the sources (never the live qr/: an
+identity-less regen there would clobber the identity-bound published
+manifest, which gen_bot_qr.py now refuses) and verifies it loads.
 
 Usage: ./venv/bin/python test_external_caller.py
 """
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -61,29 +65,36 @@ def bot_nostr_pub():
 
 def test_manifest_qr():
     repo = os.path.dirname(os.path.abspath(__file__))
-    out = subprocess.run(
-        [sys.executable, os.path.join(repo, "gen_bot_qr.py"),
-         "--bot", "mesh-voice", "--name", "Mesh Voice",
-         "--ip", "100.68.40.50", "--manifest",
-         "--nostr-pubkey", bot_nostr_pub(),
-         "--relay", "wss://relay.primal.net"],
-        capture_output=True, text=True, timeout=60, cwd=repo)
-    check("gen_bot_qr --manifest ran", out.returncode == 0)
-    contact = json.loads(out.stdout.strip().splitlines()[0])
-    check("legacy Meshenger QR payload unchanged shape",
-          set(contact) == {"name", "public_key", "addresses"})
-    mjson = os.path.join(repo, "qr", "mesh-voice-manifest.json")
-    mpng = os.path.join(repo, "qr", "mesh-voice-manifest.png")
-    check("manifest JSON + QR PNG written",
-          os.path.isfile(mjson) and os.path.getsize(mpng) > 0)
-    with open(mjson) as f:
-        manifest = json.load(f)
-    verified = verify_manifest(manifest)
-    check("signed manifest verifies (issuer + bindings)",
-          verified["abilities"] == {"voice": True, "video": False})
-    roundtrip = decode_qr_payload(encode_qr_payload(manifest))
-    check("manifest QR payload decodes back to signed manifest",
-          roundtrip["signature"] == manifest["signature"])
+    tmp = tempfile.mkdtemp(prefix="mv-ext-manifest-")
+    try:
+        for name in os.listdir(repo):
+            if name.endswith(".py"):
+                shutil.copy(os.path.join(repo, name), tmp)
+        out = subprocess.run(
+            [sys.executable, os.path.join(tmp, "gen_bot_qr.py"),
+             "--bot", "mesh-voice", "--name", "Mesh Voice",
+             "--ip", "100.68.40.50", "--manifest",
+             "--nostr-pubkey", bot_nostr_pub(),
+             "--relay", "wss://relay.primal.net"],
+            capture_output=True, text=True, timeout=60, cwd=tmp)
+        check("gen_bot_qr --manifest ran", out.returncode == 0)
+        contact = json.loads(out.stdout.strip().splitlines()[0])
+        check("legacy Meshenger QR payload unchanged shape",
+              set(contact) == {"name", "public_key", "addresses"})
+        mjson = os.path.join(tmp, "qr", "mesh-voice-manifest.json")
+        mpng = os.path.join(tmp, "qr", "mesh-voice-manifest.png")
+        check("manifest JSON + QR PNG written",
+              os.path.isfile(mjson) and os.path.getsize(mpng) > 0)
+        with open(mjson) as f:
+            manifest = json.load(f)
+        verified = verify_manifest(manifest)
+        check("signed manifest verifies (issuer + bindings)",
+              verified["abilities"] == {"voice": True, "video": False})
+        roundtrip = decode_qr_payload(encode_qr_payload(manifest))
+        check("manifest QR payload decodes back to signed manifest",
+              roundtrip["signature"] == manifest["signature"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def relay_handler(ws, clients):

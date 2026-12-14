@@ -174,6 +174,38 @@ tail -3 mesh-voice.log
 2. Tap the contact → **Call**. The bot auto-answers and plays the greeting.
 3. Hang up from either side.
 
+## 5. Deploy / rollback (single-host loopback, exercised 2026-12-14)
+
+`deploy-rollback.sh` wraps `run-service.sh`: deploy checks out a commit,
+restarts, and probes with a loopback `test_phone.py` call; rollback
+checks out the recorded previous commit, restarts, probes again, and
+verifies the `qr/` identity files are byte-identical to before the
+deploy. A failed deploy probe rolls back automatically.
+
+```bash
+# identity env first (same names run-service.sh/service use):
+export MESH_VOICE_LAYER2=1 MESH_VOICE_REQUIRE_IDENTITY=1
+# MESH_VOICE_SID_ID, MESH_VOICE_CARD_ID, MESH_VOICE_CARD_ACTING_HASH set
+./deploy-rollback.sh deploy <new-commit>   # records previous commit + qr hashes
+./deploy-rollback.sh rollback              # back to that previous commit
+./deploy-rollback.sh probe                 # listen + loopback call only
+./deploy-rollback.sh status
+```
+
+Named fail-closed refusals (never guesses): unknown commit, dirty tree,
+deploy target not a descendant of HEAD, missing rollback state, rollback
+target tree missing or not an ancestor of HEAD, pidfile pid that is not
+mesh-voice, port still bound after stop, changed identity hashes.
+A stale pidfile (dead pid) is named and cleared.
+
+Honest limits: one host only; restart downtime on every deploy/rollback
+— **no zero-downtime, no rolling deploy, no off-host anything**. The
+rollback is code-only: `qr/`, `models/` and the bot key are untouched
+(their hashes are verified, not restored), and the Meshenger TCP door
+and Layer-2 door are unchanged. Exercised: deployed the rollback-script
+commit over `88feb20`, loopback call PASS, rolled back to `88feb20`,
+call PASS again, card/binding/manifest sha256 identical throughout.
+
 ## What v1 does and doesn't do
 
 - ✅ Shows online, answers calls, full Meshenger-compatible signaling

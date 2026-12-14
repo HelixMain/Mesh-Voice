@@ -4,3 +4,6 @@ qr/
 *.log
 models/
 mesh-voice.pid
+.deploy-state
+.deploy-state.hashes
+.deploy.lock/
