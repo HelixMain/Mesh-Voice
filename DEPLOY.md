@@ -216,6 +216,20 @@ call PASS again, card/binding/manifest sha256 identical throughout.
   phone call over the tailnet is still unverified, and a real agent
   brain would replace `local_agent.py` via `--agent-cmd`.
 
+## Backup, restore and health
+
+State this endpoint owns (published card, identity-binding record, manifest,
+non-secret operator config) has a fail-closed archive tool:
+
+```bash
+./venv/bin/python mesh_state.py backup  --repo . --out /tmp/mesh-voice-state.tar.gz
+./venv/bin/python mesh_state.py restore --archive /tmp/mesh-voice-state.tar.gz --target /tmp/restore
+./venv/bin/python mesh_state.py health  --repo .    # exit 0 ok / 1 fail / 2 skip
+```
+
+The private keys under `~/.config/mesh-voice/` are excluded by name and never
+read. Details, refusals and limits: `docs/operations-backup.md`.
+
 ## Keeping it running
 
 For anything beyond a quick test, use the persistent service setup:

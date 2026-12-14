@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "agent_id": "mesh-voice",
+  "name": "Mesh Voice",
+  "owner": "",
+  "tenant": "",
+  "card_id": "dna_meshvoice0001",
+  "acting_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "expiry": 1805005090,
+  "issuer": {
+    "curve": "ed25519",
+    "public_key": "455670ba8b4b59716d1368a28a6e104184905f9f69351830e666b7ab46aa1da2"
+  },
+  "key_bindings": [
+    {
+      "curve": "ed25519",
+      "protocol": "meshenger",
+      "public_key": "455670ba8b4b59716d1368a28a6e104184905f9f69351830e666b7ab46aa1da2",
+      "proof": "4855514844ad690f940b7a7f05cfeee6b99a8fc1f0459bb61c3e832e47738dc9c93e220b253f88af8600f3ba1588992991b9c76ec53790bb989de6ba48f0d10a",
+      "subject": "ebae5ea46e997bf76f7bc6b56463af756569323d69de52131c271e2261269cec"
+    },
+    {
+      "curve": "secp256k1",
+      "protocol": "nostr",
+      "public_key": "f171f528162bf73bf1fb5faa4f9498f54fcbe88cb163f50b08a39c487e39684a",
+      "proof": "e8623ffe5f0a72e42644bf47d900d2306b8cb9c64f0e82d561a4008b2f9fd0684e2f9ade41c5b800cc4f4b5515c2106a9cfa0c6d678fbad048603e2f21993509",
+      "subject": "ebae5ea46e997bf76f7bc6b56463af756569323d69de52131c271e2261269cec"
+    }
+  ],
+  "identity": {
+    "sid_id": "sid_mesh-voice-bot",
+    "card_id": "dna_meshvoice0001",
+    "acting_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+  },
+  "card_fingerprint": "abad4b36264b1a4d8c86756460566bf74b8fd3af03b72a1d7b288f452bd270fe",
+  "transports": {
+    "meshenger": {
+      "addresses": [
+        "100.68.40.50"
+      ],
+      "port": 10001
+    },
+    "nostr": {
+      "relays": [
+        "wss://relay.primal.net",
+        "wss://nos.lol"
+      ]
+    }
+  },
+  "abilities": {
+    "voice": true,
+    "video": false
+  },
+  "capabilities": [
+    "contact_discovery"
+  ],
+  "signature": "756625610fa1404ad3f37318b764c5baa755ab511d2c1c7cd1fd58ecbde48aa28886360781ab08db17b0a3c298a7fddd2066855fa71e4aadfd4aca8a700a6309"
+}

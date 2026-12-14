@@ -1,0 +1,25 @@
+{
+  "schema": "helix.agent-identity-binding/1",
+  "sid_id": "sid_mesh-voice-bot",
+  "card_id": "dna_meshvoice0001",
+  "acting_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "pubkey": {
+    "alg": "ed25519",
+    "encoding": "hex",
+    "value": "455670ba8b4b59716d1368a28a6e104184905f9f69351830e666b7ab46aa1da2"
+  },
+  "door": "mesh",
+  "issued_at": 1797229090,
+  "signer_pubkey": {
+    "alg": "ed25519",
+    "encoding": "hex",
+    "value": "455670ba8b4b59716d1368a28a6e104184905f9f69351830e666b7ab46aa1da2"
+  },
+  "card_hash": "abad4b36264b1a4d8c86756460566bf74b8fd3af03b72a1d7b288f452bd270fe",
+  "expires_at": 1805005090,
+  "carrier": {
+    "kind": "card-genesis",
+    "ref": "abad4b36264b1a4d"
+  },
+  "signature": "f082bcdc3de05f7e2d686d94a1d4ed1d3bfd1a5251b974c86bf6a75b48c170621ed92ef6deb8c5be6cd1007922440b71dda551253bbc07916b3784c5c2439608"
+}

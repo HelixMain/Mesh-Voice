@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "curve": "ed25519",
+  "identity": "455670ba8b4b59716d1368a28a6e104184905f9f69351830e666b7ab46aa1da2",
+  "protocol": "meshenger-compat",
+  "abilities": {
+    "audio": true,
+    "videoSend": false,
+    "videoReceive": true,
+    "chat": true,
+    "trickleIce": false,
+    "storeAndForward": false
+  },
+  "relays": [
+    "wss://relay.primal.net",
+    "wss://nos.lol"
+  ],
+  "issued_at": 1797229090,
+  "expiry": 1805005090,
+  "bindings": [
+    {
+      "curve": "secp256k1",
+      "protocol": "meshenger-compat",
+      "public_key": "f171f528162bf73bf1fb5faa4f9498f54fcbe88cb163f50b08a39c487e39684a",
+      "proof": "04f6230cd53fcd9294737168ab62e2b6d4048dfa5f1b5ab01cccf4a2758ed758d85548a1d6af9b415a35860c4b614142c3b17b597e23476ef8dda8e4e739a000",
+      "sid_id": "sid_mesh-voice-bot",
+      "card_id": "dna_meshvoice0001",
+      "acting_hash": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    }
+  ],
+  "fingerprint": "abad4b36264b1a4d8c86756460566bf74b8fd3af03b72a1d7b288f452bd270fe",
+  "signature": "bb6969a5f9cd41e5e0a9f75261bb2e2931fe4a975f6d84fcc3fc32bcf940422463b154d9b80e0b1027cd8d87e0021b7bb0e7664e13baa48a3a7346723ba91703"
+}

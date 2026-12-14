@@ -1,6 +1,6 @@
 venv/
 __pycache__/
-qr/
+/qr/
 *.log
 models/
 mesh-voice.pid
