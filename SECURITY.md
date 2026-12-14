@@ -81,7 +81,7 @@ NIP-44). Line numbers are for commit `HEAD` of this sweep.
 Regression run after the fixes: `test_pipeline` 12/12, `test_layer2` 51/51,
 `test_card_genesis` 25/25, `test_contact_manifest` 26/26,
 `test_external_caller` 14/14, `test_nip17_wrap` 13/13 (WAVE 2),
-`test_identity_binding` 38/38 (canonical record, includes OMO fixtures), `test_phone.py` PASS, real-engine smoke PASS.
+`test_identity_binding` 44/44 (amended canonical record, includes OMO fixtures), `test_phone.py` PASS, real-engine smoke PASS.
 
 ## 5. Accepted risks and declared limits (honest, not hidden)
 

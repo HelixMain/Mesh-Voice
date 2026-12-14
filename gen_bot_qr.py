@@ -185,7 +185,7 @@ def main():
                 qrcode.make("helix-identity-binding:v1:" + _bp.rstrip("="),
                             box_size=10, border=4).save(bpng)
                 print(f"identity binding record ({record['schema']}, door="
-                      f"{record['door']}, signer={record['signer_pubkey'][:16]}…) "
+                      f"{record['door']}, signer={record['signer_pubkey']['value'][:16]}…) "
                       f"written to {bpng} + {bjson}", file=sys.stderr)
 
 

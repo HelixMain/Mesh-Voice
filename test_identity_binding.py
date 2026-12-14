@@ -34,7 +34,6 @@ from card_genesis import (
     build_binding_record,
     build_card,
     binding_body,
-    parse_rfc3339,
     verify_binding_record,
     verify_identity_binding,
 )
@@ -67,7 +66,7 @@ def test_omo_fixture_parity():
     if not os.path.isdir(OMO):
         check("OMO fixtures reachable for parity check", False)
         return
-    now = parse_rfc3339("2026-12-16T00:00:00Z")
+    now = 1797763200        # 2026-12-20, after the fixtures' issued_at
     for door in ("mesh", "telephone", "browser"):
         with open(os.path.join(OMO, f"{door}.json")) as f:
             rec = json.load(f)
@@ -87,20 +86,28 @@ def test_omo_fixture_parity():
 def test_record_shape_and_signature():
     card = make_card()
     rec = build_binding_record(card, SEED, carrier_ref=card["fingerprint"][:16])
-    check("record carries the contract field set",
-          set(rec) == {"schema", "sid_id", "card_id", "acting_hash", "pubkey",
-                       "door", "issued_at", "signer_pubkey", "signature",
-                       "carrier"}
-          and {"expires_at"} <= set(build_binding_record(
-              card, SEED, expires_at=int(time.time()) + 86400)))
+    full = build_binding_record(card, SEED,
+                               carrier_ref=card["fingerprint"][:16],
+                               expires_at=int(time.time()) + 86400)
+    check("record carries the amended field set",
+          set(full) == {"schema", "sid_id", "card_id", "card_hash",
+                        "acting_hash", "pubkey", "door", "issued_at",
+                        "expires_at", "signer_pubkey", "signature", "carrier"})
+    check("timestamps are integer unix seconds, not RFC 3339 strings",
+          isinstance(full["issued_at"], int)
+          and isinstance(full["expires_at"], int)
+          and not isinstance(full["issued_at"], bool))
     check("record schema/door/acting follow the contract",
           rec["schema"] == BINDING_SCHEMA and rec["door"] == "mesh"
           and rec["acting_hash"] == ACTING and rec["sid_id"] == SID)
     check("record declares the key algorithm, not just a key string",
           rec["pubkey"] == {"alg": "ed25519", "encoding": "hex",
                             "value": card["identity"]})
-    check("signer_pubkey is the genesis issuer, pinning is checkable",
-          rec["signer_pubkey"] == card["identity"])
+    check("signer_pubkey is a key object, same shape as pubkey",
+          rec["signer_pubkey"] == {"alg": "ed25519", "encoding": "hex",
+                                   "value": card["identity"]})
+    check("card_hash pins the card's exact bytes",
+          rec["card_hash"] == card["fingerprint"])
     verdict = verify_binding_record(rec, card=card, pinned_signer=card["identity"])
     check("record verifies against its card and pinned signer", verdict["ok"])
     check("signed body excludes signature and carrier",
@@ -117,10 +124,13 @@ def test_record_shape_and_signature():
     company = hashlib.sha256(b"company identity key").digest()
     split = build_binding_record(card, SEED, signer_seed=company)
     check("a provisioned signer key is separate from the runtime key",
-          split["signer_pubkey"] != card["identity"]
+          split["signer_pubkey"]["value"] != card["identity"]
           and split["pubkey"]["value"] == card["identity"]
           and verify_binding_record(split, card=card,
                                     pinned_signer=split["signer_pubkey"])["ok"])
+    check("a pin may be given as bare hex or as a key object",
+          verify_binding_record(split, card=card,
+                                pinned_signer=split["signer_pubkey"]["value"])["ok"])
 
 
 def test_refusals():
@@ -132,6 +142,18 @@ def test_refusals():
         bad = dict(rec, **{field: value})
         check(f"tampered {field} refused",
               not verify_binding_record(bad, card=card)["ok"])
+
+    bad_card_hash = dict(rec, card_hash="e5" * 32)
+    check("card_hash that does not match the card refused",
+          not verify_binding_record(bad_card_hash, card=card)["ok"])
+
+    str_time = dict(rec, issued_at="2026-12-14T00:00:00Z")
+    check("an RFC 3339 issued_at is refused (integer only)",
+          not verify_binding_record(str_time, card=card)["ok"])
+
+    bare_signer = dict(rec, signer_pubkey=rec["signer_pubkey"]["value"])
+    check("a bare-hex signer_pubkey is refused (key object only)",
+          not verify_binding_record(bare_signer, card=card)["ok"])
 
     prefixed = dict(rec, acting_hash="sha256:" + ACTING)
     check("sha256:-prefixed acting_hash refused (bare hex only)",

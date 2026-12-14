@@ -500,3 +500,41 @@ regressions `test_card_genesis` 25/25, `test_contact_manifest` 26/26,
 `test_external_caller` 14/14, `test_phone.py` PASS; service restarted on HEAD,
 pid 3735728, `127.0.0.1:10001`, serving the published card `fp=80bf36aa…` with
 its published record (`signer=455670ba8b4b5971…`, `issued=2026-12-14T06:04:54Z`).
+
+## Amendment (OMO reconciliation, agent-phone f54d536)
+
+Helixmain amended `helix.agent-identity-binding/1` after porting agent-phone's
+real loader. mesh-voice is now on the amended shape; it was on the pre-amendment
+one at `19fd32e`:
+
+| Field | Before (ours, `19fd32e`) | Amended (now) |
+| --- | --- | --- |
+| `issued_at` / `expires_at` | RFC 3339 strings | **integer unix seconds** |
+| `signer_pubkey` | bare 64-hex string | **`{alg, encoding, value}` object**, ed25519/hex |
+| `card_hash` | absent | **optional, bare 64-hex** full card digest, separate from `acting_hash` and `card_id` |
+
+The reason is the one the contract gives: a signed body must have exactly one
+spelling of an instant, and `Z`, `+00:00` and fractional seconds are three
+spellings of one moment. The same argument applies to key fields, so the signer
+is a key object too. `schema` stays `helix.agent-identity-binding/1` and `door`
+stays `mesh`.
+
+What changed here: `build_binding_record` emits ints, a key-object signer and
+`card_hash` (the card fingerprint); `_binding_shape_error` refuses an RFC 3339
+timestamp, a bare-string signer and a malformed `card_hash`;
+`verify_binding_record` pins against either a bare hex pin or a key object,
+compares `card_hash` with the card's bytes when a card is present, and returns
+`card_hash` in its verdict. `rfc3339()`/`parse_rfc3339()` are gone rather than
+left as a second way to spell a time.
+
+Re-signed under the amended body: `qr/mesh-voice-binding.json|png` (the
+published record, `issued_at=1797229090`, `card_hash=abad4b36…`). OMO's three
+amended fixtures still verify here at a pinned `now`.
+
+Evidence: `test_identity_binding.py` 44/44 (was 38/38: +6 checks for int
+timestamps, the key-object signer, `card_hash` agreement and the two new
+refusals). Regressions: `test_card_genesis` 25/25, `test_contact_manifest`
+26/26, `test_layer2` 51/51, `test_nip17_wrap` 13/13, `test_pipeline` 12/12,
+`test_external_caller` 14/14, real-engine smoke PASS. Service restarted on the
+amended code: pid 3743065, `127.0.0.1:10001`, serving card `fp=abad4b36…` and
+the re-signed record it verifies.

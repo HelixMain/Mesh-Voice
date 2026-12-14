@@ -252,15 +252,24 @@ so the browser, mesh and telephone doors can verify one shape:
 
 ```json
 {"schema":"helix.agent-identity-binding/1","sid_id":"sid_mesh-voice-bot",
- "card_id":"dna_meshvoice0001","acting_hash":"<bare 64 hex>",
+ "card_id":"dna_meshvoice0001","card_hash":"<bare 64 hex, the card's bytes>",
+ "acting_hash":"<bare 64 hex>",
  "pubkey":{"alg":"ed25519","encoding":"hex","value":"<door key>"},
- "door":"mesh","issued_at":"2026-12-14T06:04:54Z","expires_at":"...",
- "signer_pubkey":"<ed25519 hex>","signature":"<128 hex>",
+ "door":"mesh","issued_at":1797229090,"expires_at":1805005090,
+ "signer_pubkey":{"alg":"ed25519","encoding":"hex","value":"<ed25519 hex>"},
+ "signature":"<128 hex>",
  "carrier":{"kind":"card-genesis","ref":"<card fp prefix>"}}
 ```
 
 - **Signed bytes:** the record minus `signature` and `carrier`, JSON keys
-  sorted at every level, compact, UTF-8. OMO's own three fixtures verify
+  sorted at every level, compact, UTF-8. Timestamps are **integer unix
+  seconds**, not RFC 3339 strings: an instant has to have one spelling inside
+  a signed body (OMO amendment after agent-phone `f54d536`). Every key,
+  including `signer_pubkey`, is a `{alg, encoding, value}` object.
+- **`card_hash` vs `acting_hash`:** `card_hash` pins the card's exact bytes
+  (optional), `acting_hash` is the seven acting keys that decide authority, and
+  `card_id` only names the card. A bookkeeping edit changes the first, not the
+  second. OMO's own three fixtures verify
   against this code, and our records verify against their canonicaliser.
 - **Which key signs:** `signer_pubkey` is the endpoint's Ed25519 issuer key,
   the same key as `card.identity` (the Meshenger Door-1 device key). The Nostr
@@ -283,7 +292,7 @@ so the browser, mesh and telephone doors can verify one shape:
   expiry/future-dated, disagreement with the card. Nothing about the card or
   media changes on a refusal.
 
-Test: `./venv/bin/python test_identity_binding.py` (38 checks, includes OMO's
+Test: `./venv/bin/python test_identity_binding.py` (44 checks, includes OMO's
 own fixtures and the refusal set).
 
 ## Identity binding: SID + CARD acting_hash (WAVE 1, section 7B)

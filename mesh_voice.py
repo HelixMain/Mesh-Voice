@@ -680,7 +680,7 @@ def main():
                     sys.exit(f"identity binding: {e}; refusing to serve")
                 print(f"[{ep.bot}] identity binding {our_binding['schema']} "
                       f"door={our_binding['door']} "
-                      f"signer={our_binding['signer_pubkey'][:16]}… "
+                      f"signer={our_binding['signer_pubkey']['value'][:16]}… "
                       f"pubkey={our_binding['pubkey']['alg']}/"
                       f"{our_binding['pubkey']['encoding']} "
                       f"issued={our_binding['issued_at']}",

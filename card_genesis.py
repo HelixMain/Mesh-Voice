@@ -164,23 +164,38 @@ BINDING_SCHEMA = "helix.agent-identity-binding/1"
 BINDING_DOORS = ("browser", "mesh", "telephone")
 BINDING_REQUIRED = ("schema", "sid_id", "card_id", "acting_hash", "pubkey",
                     "door", "issued_at", "signer_pubkey", "signature")
-BINDING_OPTIONAL = ("expires_at", "carrier")
+# card_hash pins the exact card bytes (bare hex); expires_at and carrier are
+# optional. Timestamps are integer unix seconds after OMO's amendment
+# (agent-phone f54d536): one spelling of an instant inside a signed body.
+BINDING_OPTIONAL = ("card_hash", "expires_at", "carrier")
 BINDING_CARRIER_KINDS = ("nostr-kind0", "card-genesis", "registry-file")
 BINDING_ALGS = ("ed25519", "secp256k1-xonly")
 BINDING_ENCODINGS = ("hex", "bech32")
 CARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
-RFC3339_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
 
 
-def rfc3339(ts: int) -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+def key_object(alg: str, encoding: str, value: str) -> dict:
+    """Every key in a record has the same shape: never a bare hex string."""
+    return {"alg": alg, "encoding": encoding, "value": value}
 
 
-def parse_rfc3339(text) -> int:
-    if not isinstance(text, str) or not RFC3339_RE.match(text):
-        raise CardError(f"not an RFC 3339 UTC timestamp, got {text!r}")
-    clean = text.split(".")[0].rstrip("Z")
-    return calendar.timegm(time.strptime(clean, "%Y-%m-%dT%H:%M:%S"))
+def key_value(key, field: str = "pubkey") -> str:
+    """Read a key object strictly. A bare string is not a key object and is
+    refused, because a reader must never special-case one key field."""
+    if not isinstance(key, dict) or set(key) != {"alg", "encoding", "value"}:
+        raise CardError(f"binding {field} must be an {{alg, encoding, value}} object")
+    return str(key["value"]).lower()
+
+
+def pinned_hex(pin) -> str:
+    """Accept a pin as bare hex or as a key object; anything else is an error."""
+    if isinstance(pin, dict):
+        if pin.get("alg") != "ed25519" or pin.get("encoding") != "hex":
+            raise CardError("pinned signer must be an ed25519/hex key")
+        return key_value(pin, "signer_pubkey")
+    if not isinstance(pin, str) or not HEX64.match(pin.strip().lower()):
+        raise CardError("pinned signer must be 64-hex ed25519")
+    return pin.strip().lower()
 
 
 def binding_body(record) -> str:
@@ -198,7 +213,8 @@ def binding_digest(record) -> str:
 
 def build_binding_record(card: dict, seed: bytes, *, door: str = "mesh",
                          issued_at=None, expires_at=None, signer_seed=None,
-                         carrier_ref: str | None = None) -> dict:
+                         carrier_ref: str | None = None,
+                         include_card_hash: bool = True) -> dict:
     """Sign the canonical (sid_id, card_id, acting_hash) triple for this card.
 
     `seed` is the Ed25519 issuer seed of the genesis: it is also the Door-1
@@ -224,11 +240,16 @@ def build_binding_record(card: dict, seed: bytes, *, door: str = "mesh",
         "acting_hash": acting,
         "pubkey": {"alg": "ed25519", "encoding": "hex", "value": issuer_pk},
         "door": door,
-        "issued_at": rfc3339(issued_at if issued_at is not None else now),
-        "signer_pubkey": signer_pk,
+        "issued_at": int(issued_at if issued_at is not None else now),
+        "signer_pubkey": key_object("ed25519", "hex", signer_pk),
     }
+    if include_card_hash:
+        fingerprint = card.get("fingerprint")
+        if not isinstance(fingerprint, str) or not HEX64.match(fingerprint.lower()):
+            raise CardError("card has no fingerprint to pin as card_hash")
+        record["card_hash"] = fingerprint.lower()
     if expires_at is not None:
-        record["expires_at"] = rfc3339(expires_at)
+        record["expires_at"] = int(expires_at)
     if carrier_ref:
         record["carrier"] = {"kind": "card-genesis", "ref": str(carrier_ref)}
     record["signature"] = signer_sk.sign(
@@ -268,6 +289,10 @@ def _binding_shape_error(record) -> str | None:
         return "binding card_id malformed"
     if not isinstance(record["acting_hash"], str) or             not HEX64.match(record["acting_hash"]):
         return "binding acting_hash must be bare lowercase 64-hex (no sha256:)"
+    if "card_hash" in record and (
+            not isinstance(record["card_hash"], str) or
+            not HEX64.match(record["card_hash"])):
+        return "binding card_hash must be bare lowercase 64-hex (no sha256:)"
     pk = record["pubkey"]
     if not isinstance(pk, dict) or set(pk) != {"alg", "encoding", "value"}:
         return "binding pubkey must be {alg, encoding, value}"
@@ -279,14 +304,19 @@ def _binding_shape_error(record) -> str | None:
         return "binding pubkey value malformed"
     if record["door"] not in BINDING_DOORS:
         return f"binding door not allowed: {record['door']!r}"
-    try:
-        parse_rfc3339(record["issued_at"])
-        if "expires_at" in record:
-            parse_rfc3339(record["expires_at"])
-    except CardError as e:
-        return str(e)
-    if not isinstance(record["signer_pubkey"], str) or             not HEX64.match(record["signer_pubkey"]):
-        return "binding signer_pubkey must be 64-hex ed25519"
+    for field in ("issued_at", "expires_at"):
+        if field in record:
+            value = record[field]
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                return (f"binding {field} must be integer unix seconds, "
+                        f"not {type(value).__name__}")
+    signer = record["signer_pubkey"]
+    if not isinstance(signer, dict) or set(signer) != {"alg", "encoding", "value"}:
+        return "binding signer_pubkey must be an {alg, encoding, value} object"
+    if signer.get("alg") != "ed25519" or signer.get("encoding") != "hex":
+        return "binding signer_pubkey must be ed25519/hex"
+    if not isinstance(signer.get("value"), str) or not HEX64.match(signer["value"].lower()):
+        return "binding signer_pubkey.value must be 64-hex"
     sig = record["signature"]
     if not isinstance(sig, str) or not re.fullmatch(r"[0-9a-f]{128}", sig):
         return "binding signature must be 128 hex"
@@ -316,12 +346,16 @@ def verify_binding_record(record, *, card=None, expected_door: str = "mesh",
         return {"ok": False, "reason": shape}
     now = int(now if now is not None else time.time())
 
-    signer = record["signer_pubkey"].lower()
+    signer = key_value(record["signer_pubkey"], "signer_pubkey")
     if pinned_signer is not None:
         # A provisioned identity key (the contract's company key) is pinned by
         # the reader from provisioning; the record may not name its own trust
         # anchor, so the pin decides and nothing else is accepted.
-        if str(pinned_signer).lower() != signer:
+        try:
+            pin = pinned_hex(pinned_signer)
+        except CardError as e:
+            return {"ok": False, "reason": str(e)}
+        if pin != signer:
             return {"ok": False,
                     "reason": "binding signer_pubkey is not the pinned identity key"}
     elif card is not None and str(card.get("identity", "")).lower() != signer:
@@ -336,17 +370,14 @@ def verify_binding_record(record, *, card=None, expected_door: str = "mesh",
     if record["door"] != expected_door:
         return {"ok": False,
                 "reason": f"binding is for the {record['door']} door, not {expected_door}"}
-    try:
-        issued = parse_rfc3339(record["issued_at"])
-        if issued > now + MAX_CLOCK_SKEW_S:
-            return {"ok": False, "reason": "binding issued in the future"}
-        if "expires_at" in record and parse_rfc3339(record["expires_at"]) <= now:
+    issued = record["issued_at"]
+    if issued > now + MAX_CLOCK_SKEW_S:
+        return {"ok": False, "reason": "binding issued in the future"}
+    if "expires_at" in record:
+        if record["expires_at"] <= now:
             return {"ok": False, "reason": "binding expired"}
-    except CardError as e:
-        return {"ok": False, "reason": str(e)}
-    if "expires_at" in record and \
-            parse_rfc3339(record["expires_at"]) < issued:
-        return {"ok": False, "reason": "binding expires before it was issued"}
+        if record["expires_at"] < issued:
+            return {"ok": False, "reason": "binding expires before it was issued"}
 
     # The triple is cross-checked against the card, never trusted from the
     # record alone: a record can be old, a card cannot lie about its bytes.
@@ -367,6 +398,10 @@ def verify_binding_record(record, *, card=None, expected_door: str = "mesh",
                 pk["value"].lower() != str(card.get("identity", "")).lower():
             return {"ok": False,
                     "reason": "binding pubkey is not the card's runtime identity key"}
+        if "card_hash" in record and \
+                record["card_hash"] != str(card.get("fingerprint", "")).lower():
+            return {"ok": False,
+                    "reason": "binding card_hash does not match the card's bytes"}
     if expected_sid_id and record["sid_id"] != expected_sid_id:
         return {"ok": False, "reason": "binding SID is not this endpoint's"}
     if expected_acting_hash and record["acting_hash"] != \
@@ -374,7 +409,8 @@ def verify_binding_record(record, *, card=None, expected_door: str = "mesh",
         return {"ok": False, "reason": "binding CARD acting_hash is stale/mismatched"}
     return {"ok": True, "source": "record", "sid_id": record["sid_id"],
             "card_id": record["card_id"], "acting_hash": record["acting_hash"],
-            "signer_pubkey": signer, "door": record["door"]}
+            "signer_pubkey": signer, "door": record["door"],
+            "card_hash": record.get("card_hash")}
 
 
 def verify_identity_binding(card, record=None, *, pinned_signer=None,
