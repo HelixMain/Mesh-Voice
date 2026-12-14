@@ -33,6 +33,7 @@ comes up, the user's audio arrives on an `audio` track, hangup arrives on the
 - `speech_pipeline.py` — local speech pipeline: audio → STT → agent reply → TTS (pluggable backends, optional `--speech`)
 - `test_pipeline.py` — offline smoke test for the speech pipeline (no models/network)
 - `test_contact_manifest.py` — offline tests for the signed contact manifest and curve separation (no network)
+- `test_external_caller.py` — external-caller interop: an independent aiortc/websocket caller (not `test_phone.py`) calls a real `mesh_voice.py` subprocess over loopback via a fake relay, completes spoken-reply audio -> hangup through the speech pipeline, and re-verifies the signed manifest QR
 - `nostr_layer2.py` — Layer 2 (Agent-Mesh way): MKD-20 discovery + kind-1059/NIP-44 relay signalling + WebRTC call endpoint (separate secp256k1 key, see Access layers below)
 - `test_layer2.py` — loopback proof for the Layer 2 door (Agent-Mesh wire shapes, no relay/network)
 - `requirements.txt` / `requirements-speech.txt` — core deps / optional faster-whisper STT
@@ -124,6 +125,15 @@ Meshenger phone LAN proof (blocked-physical, own item).
   16 kHz → 48 kHz frame conversion, queued track). Note: `test_phone.py`
   sends no microphone audio, so live utterance handling is covered by
   `test_pipeline.py` frame feeding, not by a real caller.
+- 2026-12-13 external-caller interop (`test_external_caller.py`, PASS
+  12/12): a caller that is not mesh-voice/test_phone initiates a
+  Layer-2 call to a real service subprocess over loopback (fake
+  relay, StubSTT -> local agent -> ToneTTS), receives non-silent
+  spoken-reply audio, and hangs up; the signed manifest QR is
+  regenerated and verifies. This proof found and fixed a real
+  defect: `QueuedAudioTrack` frames carried no `pts`, crashing
+  aiortc's Opus encoder and silently killing outbound audio —
+  frames are now timestamp-stamped in `speech_pipeline.py`.
 - 2026-12-12 real-engine smoke (`test_real_smoke.py`): Piper spoke a test
   sentence -> faster-whisper `tiny` transcribed it -> `local_agent.py`
   replied -> Piper spoke the reply. PASS. Versions: faster-whisper 1.2.1,

@@ -96,6 +96,14 @@ selected* backend, never the hoped-for one.
    is handled (`browser_candidate_to_aiortc`, buffered pre-offer);
    our own candidates only ever ride inside the SDP. Any future
    aiortc upgrade that adds trickle changes this declaration.
+   Follow-up 2026-12-13: the external-caller proof found a second
+   aiortc lock-in in the same area — hand-built `AudioFrame`s with
+   `pts=None` crash the Opus encoder (`packets[0].pts -
+   first_packet_pts`) and kill the RTP sender, so no queued reply
+   audio ever reached a caller. Fixed by stamping sequential
+   pts/time_base in `QueuedAudioTrack.recv` (`speech_pipeline.py`);
+   regression proof is `test_external_caller.py` PASS 12/12.
+
 2. **No STUN/TURN configurability** — plain `RTCPeerConnection()`
    at `mesh_voice.py:134` and `nostr_layer2.py:510`; no `iceServers`
    parameter exists on any CLI/env path. Fine on loopback/LAN,

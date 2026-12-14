@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import wave
+from fractions import Fraction
 
 TARGET_SR = 16000
 OUT_SR = 48000
@@ -441,23 +442,35 @@ except Exception:  # aiortc missing: pipeline helpers still usable, track is not
 
 
 class QueuedAudioTrack(_MediaStreamTrack):
-    """Outgoing aiortc track fed from a queue; silence when nothing queued."""
+    """Outgoing aiortc track fed from a queue; silence when nothing queued.
+
+    Every frame is stamped with a sequential pts/time_base here: frames
+    built by hand (out_frames_from_wav, the greeting pump, silence)
+    otherwise carry pts=None, which crashes aiortc's Opus encoder
+    (packets[0].pts - first_packet_pts) and silently kills the RTP
+    sender -- found by test_external_caller.py, where the caller
+    received zero outbound frames despite spoken replies being queued.
+    """
     kind = "audio"
 
     def __init__(self):
         super().__init__()
         self.queue = asyncio.Queue()
+        self._next_pts = 0
 
     async def recv(self):
         from av import AudioFrame
         try:
-            return await asyncio.wait_for(self.queue.get(), timeout=FRAME_MS / 1000)
+            frame = await asyncio.wait_for(self.queue.get(), timeout=FRAME_MS / 1000)
         except asyncio.TimeoutError:
             samples = OUT_SR * FRAME_MS // 1000
             frame = AudioFrame(format="s16", layout="mono", samples=samples)
             frame.sample_rate = OUT_SR
             frame.planes[0].update(b"\x00" * samples * 2)
-            return frame
+        frame.pts = self._next_pts
+        frame.time_base = Fraction(1, OUT_SR)
+        self._next_pts += frame.samples
+        return frame
 
 
 
