@@ -154,7 +154,10 @@ startup the process:
    (64 hex sha256, `sha256:` prefix accepted and normalised);
 2. if `qr/<bot>-manifest.json` exists, refuses to start when its SID/CARD
    differ from the configured ones (a stale published card is a refusal);
-3. Ed25519-issues its Card Genesis (fingerprint + signature over the
+3. Ed25519-issues its Card Genesis — or, when `qr/<bot>-card.json` still
+   verifies for this bot, key and SID/CARD, **serves that published card**, so
+   a caller that pinned the QR fingerprint is not surprised by a new
+   `issued_at` (fingerprint + signature over the
    canonical body, secp256k1 signalling key bound by its own proof, SID and
    acting_hash signed into the binding) and logs
    `card genesis meshenger-compat/ed25519/<id>… fp=<fp>… sid=… acting_hash=…`;
@@ -183,7 +186,8 @@ Nostr key changes, then restart:
 ./venv/bin/python test_real_smoke.py    # Piper -> whisper tiny -> local agent -> Piper
 ./venv/bin/python test_phone.py --bot-pubkey <bot pubkey> --host 127.0.0.1
 ./venv/bin/python test_layer2.py         # 51 checks: call, stale, reconnect, multi-peer
-./venv/bin/python test_card_genesis.py   # 23 checks: card accept + refusals
+./venv/bin/python test_card_genesis.py   # 25 checks: card accept, refusals, QR pinning
+./venv/bin/python test_nip17_wrap.py     # 13 checks: inbound 3-layer NIP-17 unwrap
 ./venv/bin/python test_contact_manifest.py  # 26 checks: manifest + identity binding
 # phone: Meshenger contact "Mesh Voice" online -> Call -> greeting, then speak
 ```

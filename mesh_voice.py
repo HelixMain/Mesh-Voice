@@ -63,6 +63,7 @@ from mesh_crypto import (
 )
 
 from nostr_layer2 import (
+    MAX_SIGNAL_AGE_S,
     Layer2CallEndpoint,
     build_announcement,
     build_auth_event,
@@ -92,6 +93,47 @@ MAX_CHAT_CHARS = 2000  # one Layer-2 chat message; longer is truncated
 
 def env_flag(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def resolve_card(bot, seed, nostr_pub, relays, identity, expiry_days=90,
+                 qr_dir=QR_DIR):
+    """Prefer the Card Genesis already published in qr/<bot>-card.json.
+
+    A caller may pin the fingerprint from that QR; presenting a freshly
+    minted card with a different `issued_at` would then look like a mismatch.
+    So: load the published card when it still verifies for this bot, key and
+    SID/CARD; otherwise mint a new one and say that the published QR is stale
+    (with the exact command to regenerate it). Never serves an unverified card.
+    """
+    path = os.path.join(qr_dir, f"{bot}-card.json")
+    if os.path.isfile(path):
+        try:
+            with open(path) as f:
+                card = json.load(f)
+            verdict = verify_card(
+                card, sender_pk=nostr_pub, protocol="meshenger-compat",
+                require_identity=identity is not None,
+                expected_sid_id=(identity or {}).get("sid_id"),
+                expected_acting_hash=(identity or {}).get("acting_hash"),
+                self_public_keys={public_key_from_seed(seed).hex(), nostr_pub})
+        except (OSError, ValueError) as e:
+            verdict = {"ok": False, "reason": f"unreadable ({e})"}
+        if verdict.get("ok"):
+            print(f"[{bot}] card genesis loaded from {path} "
+                  f"fp={card['fingerprint'][:16]}… (pinned QR stays valid)",
+                  flush=True)
+            return card
+        print(f"[{bot}] published card ignored ({verdict.get('reason')}); "
+              f"minting a new one. Regenerate the QR with: gen_bot_qr.py "
+              f"--bot {bot} --manifest --sid-id … --acting-hash …", flush=True)
+    card = build_card(
+        seed, nostr_pub, relays=relays, abilities=MESHENGER_ABILITIES,
+        expiry=int(time.time()) + expiry_days * 86400,
+        sid_id=identity["sid_id"], card_id=identity["card_id"],
+        acting_hash=identity["acting_hash"])
+    print(f"[{bot}] card genesis minted fp={card['fingerprint'][:16]}… "
+          f"(no published card for this identity/key yet)", flush=True)
+    return card
 
 
 class VoiceEndpoint:
@@ -584,13 +626,9 @@ def main():
             our_card = None
             if identity is not None:
                 try:
-                    our_card = build_card(
-                        seed, pubkey_hex(nostr_sk), relays=relays,
-                        abilities=MESHENGER_ABILITIES,
-                        expiry=int(time.time()) + args.card_expiry_days * 86400,
-                        sid_id=identity["sid_id"],
-                        card_id=identity["card_id"],
-                        acting_hash=identity["acting_hash"])
+                    our_card = resolve_card(
+                        ep.bot, seed, pubkey_hex(nostr_sk), relays, identity,
+                        args.card_expiry_days)
                 except CardError as e:
                     sys.exit(f"card: {e}; refusing to serve")
                 print(f"[{ep.bot}] card genesis {card_label(our_card)} "
@@ -633,11 +671,11 @@ def main():
                             sockets.add(ws)
                             backoff = 2.0
                             print(f"[{ep.bot}] layer2 relay connected {url}", flush=True)
-                            # Match MAX_SIGNAL_AGE_S in nostr_layer2:
-                            # older relay history is stale by definition
-                            # and replayed offers there must not seize
-                            # the endpoint on subscribe.
-                            since = int(time.time()) - 120
+                            # Match MAX_SIGNAL_AGE_S in nostr_layer2: older
+                            # relay history is stale by definition and
+                            # replayed offers there must not seize the
+                            # endpoint on subscribe.
+                            since = int(time.time()) - MAX_SIGNAL_AGE_S
                             await ws.send(json.dumps(
                                 ["REQ", sub, {"kinds": [1059], "#p": [adapter.pubkey],
                                               "since": since}]))

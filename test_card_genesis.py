@@ -126,6 +126,38 @@ def test_wire_shape():
           is False)
 
 
+def test_published_card_preference():
+    """A caller may pin the QR's card fingerprint, so the service must serve
+    the published card, not a freshly minted one with a new issued_at."""
+    import tempfile
+
+    from mesh_voice import resolve_card
+    from card_genesis import verify_card as vc
+
+    pub = pubkey_hex(BOT_NOSTR)
+    ident = {"sid_id": SID_ID, "card_id": CARD_ID, "acting_hash": ACTING}
+    with tempfile.TemporaryDirectory() as td:
+        card = build_card(BOT_SEED, pub, relays=[], expiry=int(time.time()) + 3600,
+                          sid_id=SID_ID, card_id=CARD_ID, acting_hash=ACTING)
+        path = os.path.join(td, "qcard-card.json")
+        with open(path, "w") as f:
+            json.dump(card, f)
+        loaded = resolve_card("qcard", BOT_SEED, pub, [], ident, qr_dir=td)
+        check("published card is served as-is (pinned QR fingerprint holds)",
+              loaded["fingerprint"] == card["fingerprint"])
+
+        stale = copy.deepcopy(card)
+        stale["bindings"][0]["acting_hash"] = "ff" * 32   # fingerprint now stale
+        with open(path, "w") as f:
+            json.dump(stale, f)
+        minted = resolve_card("qcard", BOT_SEED, pub, [], ident, qr_dir=td)
+        verdict = vc(minted, sender_pk=pub, protocol="meshenger-compat",
+                     require_identity=True, expected_sid_id=SID_ID,
+                     expected_acting_hash=ACTING)
+        check("unverified published card is ignored and a valid one minted",
+              minted["fingerprint"] != card["fingerprint"] and verdict["ok"])
+
+
 # ---------------------------------------------------------------- endpoint gate
 
 class Harness:
@@ -277,6 +309,7 @@ async def test_refusals_create_no_media():
 
 async def main():
     test_wire_shape()
+    test_published_card_preference()
     try:
         await asyncio.wait_for(test_endpoint_accept(), timeout=90)
         await asyncio.wait_for(test_refusals_create_no_media(), timeout=120)

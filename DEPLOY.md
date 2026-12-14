@@ -110,7 +110,8 @@ fail-closed guard doing its job, not a bug.
 ./venv/bin/python -m pip install -r requirements.txt      # idempotent, pinned
 ./venv/bin/python test_pipeline.py                        # 12/12, offline
 ./venv/bin/python test_layer2.py                          # 51/51, loopback
-./venv/bin/python test_card_genesis.py                    # 23/23
+./venv/bin/python test_card_genesis.py                    # 25/25
+./venv/bin/python test_nip17_wrap.py                      # 13/13
 ./venv/bin/python test_contact_manifest.py                # 26/26
 ./venv/bin/python test_external_caller.py                 # 14/14, real subprocess
 ./venv/bin/python test_phone.py --bot-pubkey <ed25519 pub hex> --host 127.0.0.1

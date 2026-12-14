@@ -81,8 +81,10 @@ over a Nostr relay.
   announcements (tag `d=agent-mesh-nearby-v1`, relays only, no IPs),
   same shape Agent-Mesh validates.
 - **Signalling:** subscribes `kinds:[1059], #p:<own pubkey>`, answers
-  NIP-42 AUTH, verifies outer (and NIP-17 seal) signatures before
-  decrypting, then handles `{type:call_id...}` payloads: `offer`
+  NIP-42 AUTH, verifies the outer signature **and** unwraps inbound
+  **3-layer NIP-17 gift wraps** (kind 1059 throwaway key -> kind 13 seal
+  -> kind 14 rumor, sender taken from the seal, never the wrap key),
+  then handles `{type:call_id...}` payloads: `offer`
   auto-answered, trickled `ice` accepted (buffered if it races ahead
   of the offer), same-`call_id` second `offer` answered in place
   (voice-to-video renegotiation), `hangup` closes. Media is WebRTC;
@@ -112,7 +114,7 @@ over a Nostr relay.
   waits for gathering to complete (SDP carries candidates) instead
   of trickling out; incoming trickle is fully handled. Inbound video
   is drained/discarded (no camera/avatar track on this door), and
-  Live-relay hardening: signals older than 120 s (wrapper
+  Live-relay hardening: signals older than 180 s (wrapper
   `created_at`) are dropped as stale, duplicate events/offers
   (same event id, or same call+peer+sdp via a second relay) are
   answered once, pre-offer ICE is scoped to its call, and a call
@@ -125,11 +127,17 @@ over a Nostr relay.
   channel (needs `--speech`; without it chat is logged only, and
   the Meshenger door's data channel stays log/hangup-only).
 
-Verified 2026-12-14: `test_layer2.py` PASS 51/51 (adds: reconnect inside
+Verified 2026-12-14 (WAVE 2): `test_nip17_wrap.py` PASS 13/13 — a fixture
+built by Agent-Mesh's own `buildNip17SignalEvent()` unwraps here to the exact
+offer with the caller (not the throwaway wrap key) as sender; a wrapped offer
+is answered end-to-end while our outbound stays 1-layer; tampered/damaged/
+mismatched layers and a 600 s stale wrap are refused, a 170 s one accepted
+(their jitter is up to 120 s, so the window moved to 180 s in both the check
+and the relay `REQ since`). Also `test_layer2.py` PASS 51/51 (adds: reconnect inside
 the grace window resumes one session with no stale audio, replayed old
 offers ignored, two simultaneous callers as two isolated sessions with no
 audio bleed, one caller's hangup not ending the other's call) and
-`test_card_genesis.py` PASS 23/23 (card accept + missing/tampered/
+`test_card_genesis.py` PASS 25/25 (card accept + missing/tampered/
 mismatched-binding refusals, each proven to create no media).
 
 Earlier, 2026-12-13: `test_layer2.py` PASS 27/27 (official NIP-44
@@ -273,5 +281,5 @@ prefix `helix-card-genesis:v1:`); the manifest QR keeps only its fingerprint
 version 40. Both files verify offline.
 
 ```bash
-./venv/bin/python test_card_genesis.py   # 23 checks: byte parity + accept + 3 refusals
+./venv/bin/python test_card_genesis.py   # 25 checks: byte parity, accept, 3 refusals, QR pinning
 ```

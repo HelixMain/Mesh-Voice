@@ -257,10 +257,15 @@ def verify_event(event, expected_kind=None):
 # (wrapper created_at) are stale and dropped, seen event ids and
 # answered-offer fingerprints are deduped, and a call whose peer never
 # connects (or disconnects and stays gone) is reaped so `busy` clears.
-MAX_SIGNAL_AGE_S = 120       # fresh-offer window; matches REQ since
+# Agent-Mesh's 3-layer wrap randomises both the wrap and seal created_at up
+# to 120 s into the past (nip17.ts), so a 120 s window would drop a slice of
+# legitimate offers at the boundary; 180 s keeps the replay defence (relay
+# history older than this is never requested) while accepting their jitter.
+MAX_SIGNAL_AGE_S = 180       # fresh-offer window; drives the relay REQ since
 SIGNAL_FUTURE_SKEW_S = 60    # clock-skew allowance on created_at
 CONNECT_TIMEOUT_S = 30       # offered pc never connected -> dead call
 DISCONNECTED_GRACE_S = 15    # connected pc stays disconnected -> dead
+GATHER_TIMEOUT_S = 10        # answer SDP gathering; never wait forever
 SEEN_TTL_S = 600             # dedup memory horizon
 
 
@@ -731,8 +736,15 @@ class Layer2CallEndpoint:
         await pc.setLocalDescription(answer)
         # aiortc cannot trickle, so gather first: the SDP answer then
         # carries our candidates (Agent-Mesh accepts a late answer).
-        while pc.iceGatheringState != "complete":
+        # Bounded: a malformed or unpinnable remote SDP can leave gathering
+        # running forever, and answering must not hang the whole offer path.
+        deadline = time.monotonic() + GATHER_TIMEOUT_S
+        while pc.iceGatheringState != "complete" and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
+        if pc.iceGatheringState != "complete":
+            print(f"[{self.bot}] layer2 ICE gathering still "
+                  f"{pc.iceGatheringState} after {GATHER_TIMEOUT_S}s; "
+                  f"answering with the candidates we have", flush=True)
         return pc.localDescription.sdp
 
     def _attach_pc(self, sess):

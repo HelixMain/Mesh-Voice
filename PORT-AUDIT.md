@@ -99,7 +99,7 @@ selected* backend, never the hoped-for one.
    Follow-up 2026-12-13 (live-relay wedge): relay replay of stale
    kind-1059 offers on subscribe seized `busy` (a never-connected
    pc) and every real offer was ignored. Fixed in
-   `nostr_layer2.py`: 120 s wrapper-age freshness (= REQ `since`),
+   `nostr_layer2.py`: 180 s wrapper-age freshness (= REQ `since`),
    event-id + answered-offer (call, peer, sdp) dedup answered
    once, call-scoped pre-offer ICE, and a reaper clearing
    never-connected (30 s) / long-disconnected (15 s) calls;
@@ -383,3 +383,61 @@ Contract diff, in the order they block a real cross-repo call:
   during this work (service log: `layer2 call answered`, sessions=1), but a
   recorded end-to-end verdict with the current build is Agent-Mesh's to run
   (`MESH_AGENT_PUBKEY=… npm run smoke:layer2`).
+
+---
+
+# WAVE 2 (section 7B endpoint side), implemented 2026-12-14
+
+Three items: security sweep, deployment facts, inbound 3-layer unwrap.
+
+## 1. Security sweep — SECURITY.md
+
+Secret scan (tracked files + full history) clean; `pip-audit` clean on core
+and speech requirements; `requirements.txt` pinned to the audited versions.
+`SECURITY.md` carries the authorization table: every path that can produce a
+reply or a teardown, with file:line and exactly what is checked (Door-1
+signal/call/audio/datachannel, Layer-2 signal/card gate/offer/ICE/chat/
+hangup, manifest verify, startup identity). Fixed in scope: Door-1 frame cap
+16 MB → 1 MB, max 8 Door-1 calls, offer SDP ≤ 256 KB, Layer-2 chat ≤ 2000
+chars with one in-flight reply per call, chat-signal fallback declared
+instead of silently dropped.
+
+## 2. Deployment facts — DEPLOY.md §0
+
+Measured with `ss` on the running pid: **TCP 10001** is the only listening
+socket (the one the Meshenger app dials), WebRTC media is **UDP ephemeral per
+call** with host candidates only (no TURN/STUN, no fixed range), Layer 2 is
+**outbound WSS 443** to the two relays, and there is **no HTTP listener**.
+The identity env names (`MESH_VOICE_SID_ID`, `MESH_VOICE_CARD_ID`,
+`MESH_VOICE_CARD_ACTING_HASH`, `MESH_VOICE_REQUIRE_IDENTITY`) are documented
+with the start/status/ss/card-log output of an actual run (pid 3713413) and a
+once-run verify sequence.
+
+## 3. Inbound 3-layer NIP-17 unwrap
+
+The unwrap was already implemented in `decrypt_signal_event` but never proven
+against real wrapped bytes. Now it is, and one real defect fell out:
+
+- **Proof:** `fixtures/nip17-wrapped-offer.json` is an event built by
+  Agent-Mesh's own `buildNip17SignalEvent()` (read-only import at `965025f`).
+  It decrypts here to the exact offer, with the **caller from the seal** as
+  sender, not the throwaway wrap key; the fixture's layer 2 is a kind-13
+  seal, so it is genuinely 3-layer.
+- **End to end:** a wrapped offer is answered by the endpoint, and our
+  outbound answer is still **1-layer** (the contract we did not change).
+- **Refusals:** tampered outer signature, damaged wrap, rumor pubkey ≠ seal,
+  and a 600 s stale wrap are refused; a 170 s one is accepted.
+- **Defect fixed (freshness):** Agent-Mesh randomises wrap and seal
+  `created_at` up to 120 s into the past (`nip17.ts`), so our 120 s window
+  dropped a slice of legitimate offers at the boundary. `MAX_SIGNAL_AGE_S`
+  is now **180 s**, and the relay `REQ since` uses the same constant instead
+  of a hard-coded 120.
+- **Defect fixed (gathering):** `_make_answer` could wait forever for
+  `iceGatheringState == "complete"` on a malformed remote SDP, hanging the
+  offer path and never clearing the caller's slot. Now bounded at 10 s, then
+  it answers with the candidates it has.
+
+Evidence: `test_nip17_wrap.py` 13/13; regressions `test_layer2` 51/51,
+`test_card_genesis` 25/25, `test_contact_manifest` 26/26, `test_pipeline`
+12/12, `test_external_caller` 14/14, `test_phone.py` PASS, real-engine smoke
+PASS.

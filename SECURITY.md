@@ -48,7 +48,7 @@ NIP-44). Line numbers are for commit `HEAD` of this sweep.
 | **Door-1 call accept** | `mesh_voice.py:148` `handle_call` | sender key authenticated by the seal; offer present and a str; SDP ≤ 256 KB; ≤ 8 live calls; answer created only after those pass | `{"action":"dismissed"}`, no pc |
 | **Door-1 greeting / audio** | `mesh_voice.py:191` `on_track`, `mesh_voice.py:277` `on_speech_track` | media is DTLS/SRTP-authenticated by WebRTC; utterances bounded (`UtteranceCollector`, max 15 s) | track consumed, no reply |
 | **Door-1 datachannel** | `mesh_voice.py:200` `on_datachannel` | message must be JSON with `state_change == "hangup"`; everything else logged only | ignored |
-| **Layer-2 signal receive** | `nostr_layer2.py:544` `handle_event` | kind 1059 with our `#p` tag (relay REQ filter); event id + Schnorr signature (`verify_event`); `created_at` freshness ≤ 120 s, future skew ≤ 60 s; event-id dedup (TTL 600 s); gift-wrap + seal signatures verified before decryption; payload must have `type` and `call_id` | logged and dropped |
+| **Layer-2 signal receive** | `nostr_layer2.py:544` `handle_event` | kind 1059 with our `#p` tag (relay REQ filter); event id + Schnorr signature (`verify_event`); `created_at` freshness ≤ 180 s, future skew ≤ 60 s; event-id dedup (TTL 600 s); gift-wrap + seal signatures verified before decryption; payload must have `type` and `call_id` | logged and dropped |
 | **Layer-2 Card gate** | `nostr_layer2.py:807` `_check_card` → `card_genesis.py:237` `verify_card` | shape, door/protocol curve pairing, `issued_at`/`expiry` (±300 s skew), fingerprint = hash of the body, Ed25519 signature over the fingerprint, each binding's secp256k1 proof, binding curve ≠ issuer curve, sender pk = the authorised bound key, SID/CARD present when identity is required, self-card SID/CARD equals ours | refused **before** a pc exists: no session, no answer, no media |
 | **Layer-2 call accept** | `nostr_layer2.py:824` `_on_offer` | card gate above (when enabled); `call_id`+peer bound to one session; a `call_id` cannot switch peer; previously answered `(call,sender,sdp)` ignored; ≤ 4 live sessions; per-session pc, outbound track and `remote_set` re-checked before ICE | logged, no answer |
 | **Layer-2 ICE** | `nostr_layer2.py:708` `_on_ice` | candidate only applied to the session whose `(call_id, peer)` matches and whose remote description is set; buffer capped at 200 and scoped per call | ignored / buffered then dropped |
@@ -73,10 +73,14 @@ NIP-44). Line numbers are for commit `HEAD` of this sweep.
    unsupported instead of being silently dropped (declared limit, not a
    surprise).
 5. `requirements.txt` — pinned to the audited versions (see §2).
+6. `nostr_layer2.py` `_make_answer` — ICE gathering is now bounded
+   (`GATHER_TIMEOUT_S = 10`): a malformed remote SDP could leave gathering
+   running forever and hang the offer path, which also meant the caller's
+   connection slot never cleared. Found while writing the NIP-17 fixture test.
 
 Regression run after the fixes: `test_pipeline` 12/12, `test_layer2` 51/51,
-`test_card_genesis` 23/23, `test_contact_manifest` 26/26,
-`test_external_caller` 14/14, `test_phone.py` PASS, real-engine smoke PASS.
+`test_card_genesis` 25/25, `test_contact_manifest` 26/26,
+`test_external_caller` 14/14, `test_nip17_wrap` 13/13 (WAVE 2), `test_phone.py` PASS, real-engine smoke PASS.
 
 ## 5. Accepted risks and declared limits (honest, not hidden)
 
