@@ -407,6 +407,7 @@ class Layer2CallEndpoint:
         self.call_id = None
         self.peer_pk = None
         self._out_track = None
+        self.data_channel = None    # live chat channel, if peer opened one
         self._pending_ice = []      # candidates seen before remote desc
         self._remote_set = False
         self._players = []
@@ -431,6 +432,7 @@ class Layer2CallEndpoint:
             return
         self.pc, self.call_id, self.peer_pk = None, None, None
         self._out_track, self._pending_ice, self._remote_set = None, [], False
+        self.data_channel = None
 
     async def _close_pc(self):
         pc = self.pc
@@ -528,6 +530,7 @@ class Layer2CallEndpoint:
         @pc.on("datachannel")
         def on_datachannel(channel):
             print(f"[{self.bot}] layer2 datachannel {channel.label}", flush=True)
+            self.data_channel = channel
             if self._data_handler is not None:
                 self._data_handler(channel)
 
@@ -547,6 +550,23 @@ class Layer2CallEndpoint:
                                             "call_id": self.call_id,
                                             "sdp": answer_sdp})
         print(f"[{self.bot}] layer2 call answered (auto-answer)", flush=True)
+
+    def enqueue_outbound(self, frames):
+        """Queue outbound audio frames (e.g. chat TTS replies) on the
+        call's outgoing track. False when there is no live track."""
+        if self._out_track is None:
+            return False
+        for f in frames:
+            self._out_track.queue.put_nowait(f)
+        return True
+
+    def send_chat(self, text):
+        """Send a text reply on the call's data channel, if open."""
+        ch = self.data_channel
+        if ch is not None and ch.readyState == "open":
+            ch.send(text)
+            return True
+        return False
 
     async def _drain(self, track):
         """Consume (and discard) inbound video frames; mesh-voice has

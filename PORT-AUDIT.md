@@ -23,7 +23,7 @@ service (pid 3460270 at audit time) was not touched.
 | `speech_pipeline.py` backends (STT/TTS/agent factories) | reuse + adapt | Real pluggable factories exist; adapt to *declare* selected backend + capabilities instead of silent auto-fallback |
 | `contact_manifest.py` (signed, curve-separated) | reuse + adapt | Already a signed capability/discovery declaration; extend per-door abilities instead of replacing it |
 | Provider registry / credential vault (`vault://…`) | missing (not ours) | Per source §5 this lives in HelixMain's integration registry; mesh-voice should only *emit* its adapter manifest and consume config, never host the registry |
-| Glob: outbound dial, routing, guaranteed store-and-forward, video publish, STUN/TURN config, chat-to-agent routing | missing | Declared as unsupported below; none is silently implied |
+| Glob: outbound dial, routing, guaranteed store-and-forward, video publish, STUN/TURN config, Door-1 chat routing | missing | Declared as unsupported below; none is silently implied |
 
 ## Mesh port, per door
 
@@ -113,11 +113,14 @@ selected* backend, never the hoped-for one.
    Door 1: video tracks are only logged (`mesh_voice.py:159-161`).
    Honestly pre-declared in the manifest: `"video": false`
    (`contact_manifest.py:157`). Outbound video does not exist.
-4. **Chat logged, not routed** — data-channel text is printed, not
-   delivered to the speech agent or any memory/context
-   (`mesh_voice.py:411-421` Layer 2; same pattern Door 1
-   `mesh_voice.py:163-172`). Only the `hangup` state-change acts.
-   A text-only peer gets no textual replies.
+4. **Chat logged, not routed — FIXED for Layer 2 (2026-12-13)** —
+   Layer-2 `chat` text now routes through `process_text` (agent ->
+   TTS): the reply is queued as spoken audio on the same call and
+   sent back as text on the channel, proven by
+   `test_external_caller.py` (chat text reply + spoken chat reply).
+   Without `--speech` it stays log-only, and Door 1's data channel
+   (`mesh_voice.py:163-172`) remains log/hangup-only. Chat content
+   still does not enter any long-term memory/context store.
 5. **Relay defaults hard-coded** — `mesh_voice.py:377`:
    `wss://relay.primal.net` + `wss://nos.lol` (the Agent-Mesh
    defaults), overridable per-run with repeatable `--relay` but
@@ -213,7 +216,7 @@ registry already knows, credentials stay in the vault.
   },
   "limits": [
     "no_outbound_dial", "no_routing", "no_guaranteed_store_and_forward",
-    "no_video_publish", "chat_not_routed_to_agent",
+    "no_video_publish", "door1_chat_not_routed",
     "no_stun_turn_config", "single_active_layer2_call"
   ]
 }
@@ -237,6 +240,7 @@ identity in it — the acceptance test from source §5/9.
   `adapter` section or a sibling document is signed. Mesh-voice
   rule: do not edit other repos; interface needs go via Bino.
 - Outbound dial, per-contact relay routing/dedupe, guaranteed
-  store-and-forward, STUN/TURN config and chat-to-agent routing are
-  missing features, listed here so tranche 2 can scope them as
-  adapter work — none is claimed today.
+  store-and-forward and STUN/TURN config are missing features,
+  listed here so tranche 2 can scope them as adapter work — none
+  is claimed today. (Layer-2 chat routing landed 2026-12-13; Door-1
+  chat routing remains missing.)

@@ -409,17 +409,64 @@ def main():
 
             adapter_holder = [None]
 
+            async def handle_chat_text(text, channel):
+                """Layer-2 chat -> speech pipeline -> spoken + text reply
+                on the same call. Agent-Mesh chat is plain text on the
+                `chat` data channel; JSON control objects stay control."""
+                if ep.speech is None:
+                    print(f"[{ep.bot}] layer2 chat logged, no --speech "
+                          f"pipeline to route it: {text!r}", flush=True)
+                    return
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(
+                    None, ep.speech.process_text, text)
+                print(f"[{ep.bot}] layer2 chat transcript: "
+                      f"{result['transcript']!r}", flush=True)
+                print(f"[{ep.bot}] layer2 chat reply: {result['reply']!r} "
+                      f"spoken={result['spoken']}", flush=True)
+                if result.get("tts_error"):
+                    print(f"[{ep.bot}] layer2 chat tts unavailable: "
+                          f"{result['tts_error']}", flush=True)
+                if result["spoken"] and result["tts_wav"]:
+                    ad = adapter_holder[0]
+                    if ad is not None:
+                        ad.enqueue_outbound(
+                            out_frames_from_wav(result["tts_wav"]))
+                    try: os.unlink(result["tts_wav"])
+                    except OSError: pass
+                try:
+                    if channel.readyState == "open":
+                        channel.send(result["reply"])
+                except Exception:
+                    pass
+
             def data_handler(channel):
                 @channel.on("message")
                 def on_message(message):
-                    try:
-                        o = json.loads(message)
-                    except ValueError:
+                    if isinstance(message, bytes):
+                        message = message.decode(errors="replace")
+                    text = str(message).strip()
+                    if not text:
                         return
-                    print(f"[{ep.bot}] layer2 datachannel: {o}", flush=True)
-                    ad = adapter_holder[0]
-                    if o.get("state_change") == "hangup" and ad is not None and ad.pc is not None:
-                        asyncio.ensure_future(ad.pc.close())
+                    if text.startswith("{"):
+                        try:
+                            o = json.loads(text)
+                        except ValueError:
+                            o = None
+                        if isinstance(o, dict):
+                            print(f"[{ep.bot}] layer2 datachannel: {o}",
+                                  flush=True)
+                            ad = adapter_holder[0]
+                            if o.get("state_change") == "hangup" and ad is not None and ad.pc is not None:
+                                asyncio.ensure_future(ad.pc.close())
+                                return
+                            otext = o.get("text") or o.get("message") or o.get("content")
+                            if isinstance(otext, str) and otext.strip():
+                                asyncio.ensure_future(
+                                    handle_chat_text(otext.strip(), channel))
+                            return  # other JSON control: logged only
+                    print(f"[{ep.bot}] layer2 chat: {text!r}", flush=True)
+                    asyncio.ensure_future(handle_chat_text(text, channel))
 
             adapter = Layer2CallEndpoint(
                 ep.bot, nostr_sk, send_event,

@@ -148,7 +148,12 @@ async def test_external_call():
     caller = RTCPeerConnection()
     player = MediaPlayer(os.path.join(repo, "greeting.mp3"))
     caller.addTrack(player.audio)
-    caller.createDataChannel("chat")
+    channel = caller.createDataChannel("chat")
+    chat_replies = []
+
+    @channel.on("message")
+    def on_chat_message(message):
+        chat_replies.append(str(message))
     remote_audio = [0]
     connected = asyncio.Event()
     gone = asyncio.Event()
@@ -241,6 +246,26 @@ async def test_external_call():
                 await asyncio.sleep(0.25)
             check("spoken reply audio received from service", remote_audio[0] >= 5)
 
+            # Layer-2 chat: plain text on the chat channel must route
+            # through the speech pipeline and come back as BOTH a text
+            # reply on the channel and spoken (non-silent) audio.
+            baseline_loud = remote_audio[0]
+            for _ in range(100):
+                if channel.readyState == "open":
+                    break
+                await asyncio.sleep(0.1)
+            channel.send("hello chat")
+            deadline = time.time() + 20
+            while time.time() < deadline and not chat_replies:
+                await asyncio.sleep(0.25)
+            check("chat text reply received on same call",
+                  bool(chat_replies) and "Hello" in chat_replies[0])
+            deadline = time.time() + 30
+            while time.time() < deadline and remote_audio[0] < baseline_loud + 5:
+                await asyncio.sleep(0.25)
+            check("chat reply also spoken as outbound audio",
+                  remote_audio[0] >= baseline_loud + 5)
+
             await send_signal({"type": "hangup", "call_id": call_id, "reason": "bye"})
             try:
                 await asyncio.wait_for(gone.wait(), timeout=15)
@@ -266,8 +291,9 @@ async def test_external_call():
         log_f.close()
         with open(log_path) as f:
             log = f.read()
-        check("service logged transcript->reply through speech pipeline",
-              "transcript:" in log and "reply:" in log)
+        check("service logged transcript->reply + chat reply through pipeline",
+              "transcript:" in log and "reply:" in log
+              and "layer2 chat reply:" in log)
         if any(not ok for _, ok in CHECKS):
             print("--- service log ---\n" + log + "\n--- end service log ---", flush=True)
         os.unlink(log_path)

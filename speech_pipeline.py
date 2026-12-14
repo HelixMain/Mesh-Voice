@@ -335,10 +335,15 @@ class SpeechPipeline:
         self.agent = agent or EchoAgent()
         self.tts = tts or UnavailableTTS()
 
-    def process_wav(self, wav_path):
-        transcript = self.stt.transcribe(wav_path)
-        reply = self.agent.reply(transcript)
-        result = {"transcript": transcript, "reply": reply,
+    def process_text(self, text):
+        """Chat entry point: text in -> agent reply -> TTS WAV.
+
+        Same result shape as process_wav (transcript = the chat text),
+        skipping STT. Used for Layer-2 data-channel chat so a chat
+        message gets a spoken reply through the same pipeline.
+        """
+        reply = self.agent.reply(text)
+        result = {"transcript": text, "reply": reply,
                   "tts_wav": None, "spoken": False}
         try:
             fd, tts_path = tempfile.mkstemp(prefix="mesh-voice-tts-", suffix=".wav")
@@ -348,6 +353,9 @@ class SpeechPipeline:
         except Exception as e:
             result["tts_error"] = str(e)
         return result
+
+    def process_wav(self, wav_path):
+        return self.process_text(self.stt.transcribe(wav_path))
 
     def process_pcm16(self, pcm16: bytes):
         fd, wav_path = tempfile.mkstemp(prefix="mesh-voice-in-", suffix=".wav")
