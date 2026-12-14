@@ -82,6 +82,12 @@ from contact_manifest import ManifestError, verify_endpoint_identity
 CONFIG_DIR = os.path.expanduser("~/.config/mesh-voice")
 QR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qr")
 SERVER_PORT = 10001
+# Door 1 is unauthenticated by design (any Meshenger user with the QR may
+# call), so its resource use is bounded: a large SDP or an endless stream of
+# calls must not exhaust the process.
+MAX_DOOR1_CALLS = 8
+MAX_SDP_CHARS = 262_144
+MAX_CHAT_CHARS = 2000  # one Layer-2 chat message; longer is truncated
 
 
 def env_flag(name):
@@ -141,7 +147,19 @@ class VoiceEndpoint:
 
     async def handle_call(self, reader, writer, sender_pub, msg):
         offer_sdp = msg.get("offer", "")
-        if not offer_sdp:
+        if not offer_sdp or not isinstance(offer_sdp, str):
+            await self.send(writer, sender_pub, {"action": "dismissed"})
+            return
+        if len(offer_sdp) > MAX_SDP_CHARS:
+            print(f"[{self.bot}] call refused: offer SDP too large "
+                  f"({len(offer_sdp)} chars)", flush=True)
+            await self.send(writer, sender_pub, {"action": "dismissed"})
+            return
+        live = [pc for pc in self.calls
+                if pc.connectionState not in ("closed", "failed")]
+        if len(live) >= MAX_DOOR1_CALLS:
+            print(f"[{self.bot}] call refused: {len(live)} calls already "
+                  f"live (max {MAX_DOOR1_CALLS})", flush=True)
             await self.send(writer, sender_pub, {"action": "dismissed"})
             return
 
@@ -475,14 +493,36 @@ def main():
 
             adapter_holder = [None]
 
+            busy_channels = set()  # one agent/TTS run per call at a time
+
             async def handle_chat_text(text, channel):
                 """Layer-2 chat -> speech pipeline -> spoken + text reply
                 on the same call. Agent-Mesh chat is plain text on the
-                `chat` data channel; JSON control objects stay control."""
+                `chat` data channel; JSON control objects stay control.
+
+                Bounded on purpose: a caller's text is capped, and one
+                reply per call runs at a time, so a peer cannot spawn
+                unbounded agent/TTS work by pasting a flood.
+                """
                 if ep.speech is None:
                     print(f"[{ep.bot}] layer2 chat logged, no --speech "
                           f"pipeline to route it: {text!r}", flush=True)
                     return
+                if len(text) > MAX_CHAT_CHARS:
+                    print(f"[{ep.bot}] layer2 chat refused: {len(text)} chars "
+                          f"(max {MAX_CHAT_CHARS})", flush=True)
+                    text = text[:MAX_CHAT_CHARS]
+                if channel in busy_channels:
+                    print(f"[{ep.bot}] layer2 chat busy on this call, "
+                          f"dropping: {text[:60]!r}", flush=True)
+                    return
+                busy_channels.add(channel)
+                try:
+                    await reply_on_channel(text, channel)
+                finally:
+                    busy_channels.discard(channel)
+
+            async def reply_on_channel(text, channel):
                 loop = asyncio.get_running_loop()
                 result = await loop.run_in_executor(
                     None, ep.speech.process_text, text)

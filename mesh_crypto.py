@@ -23,6 +23,10 @@ from nacl.exceptions import CryptoError
 from nacl.signing import SigningKey, VerifyKey
 
 SIGN_PUB_LEN = 32
+# Sealed signalling frames are a few KB (SDP + keys). A 16 MB cap let one
+# unauthenticated TCP peer make us allocate 16 MB per frame; 1 MB is still
+# ~50x a large SDP and refuses the abuse.
+MAX_FRAME_BYTES = 1_000_000
 
 
 def public_key_from_seed(seed: bytes) -> bytes:
@@ -74,7 +78,7 @@ async def read_frame(reader) -> bytes | None:
     except (asyncio.IncompleteReadError, ConnectionError):
         return None
     (length,) = struct.unpack(">I", header)
-    if length <= 0 or length > 16_000_000:
+    if length <= 0 or length > MAX_FRAME_BYTES:
         return None
     try:
         return await reader.readexactly(length)

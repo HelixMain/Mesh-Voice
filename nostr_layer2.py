@@ -588,6 +588,13 @@ class Layer2CallEndpoint:
             sess = self._sessions.get(key)
             if sess is not None:
                 await self._end_session(sess, "hangup", resumable=False)
+        elif kind == "chat":
+            # The shared adapter allows chat as a signal-path fallback. This
+            # endpoint answers chat on the SCTP data channel only; say so
+            # instead of dropping the text silently.
+            print(f"[{self.bot}] layer2 chat signal not supported on this "
+                  f"endpoint (use the chat data channel) call="
+                  f"{signal['call_id']}", flush=True)
         # "answer" addressed to us: we are always the callee here; log only.
 
     # -- session lifecycle ------------------------------------------------
