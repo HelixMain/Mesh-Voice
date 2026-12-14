@@ -29,6 +29,13 @@ with a stale/mismatched reference) is refused when identity is required.
 Those fields are additive: Agent-Mesh's verifier ignores unknown binding
 fields but still hashes them, so the fingerprints agree.
 
+Which key is which, decided with OMO (2026-12-14), so nobody reopens it: the
+Card Genesis `identity` and the identity-binding record's `pubkey` are the same
+Ed25519 Meshenger device key, the one a caller dials to reach this door and the
+one the QR carries; the secp256k1 Nostr key is the Layer-2 *signalling* key,
+bound inside `bindings[]` and never the record's pubkey or signer. Channel
+identity and door identity are deliberately separate keys.
+
 Refusals (all before media): missing card, tampered body, wrong sender,
 expired/future-dated, wrong door, wrong curve, cross-curve key reuse, and a
 binding that lacks or contradicts the SID/CARD reference.
